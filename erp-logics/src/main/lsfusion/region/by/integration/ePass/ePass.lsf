@@ -1,0 +1,492 @@
+MODULE ePass;
+
+REQUIRE Barcode, EDIGTIN;
+    
+NAMESPACE ePass;
+
+//-- Интеграция с SOAP-сервисами ИС "Банк данных электронных паспортов товаров" (ePass)
+
+skipCheckEPass 'Не проверять повторно, если уже проверен' = DATA BOOLEAN ();
+
+TABLE ePass(Item);
+
+registeredBarcode 'Зарегистрирован ш/к'  = DATA BOOLEAN (Item) TABLE ePass;
+registeredTimeBarcode 'Дата/время проверки ш/к'  = DATA DATETIME (Item) TABLE ePass;
+nameBarcode 'Наименование ш/к'  = DATA STRING (Item) TABLE ePass;
+errorBarcode 'Ошибка ш/к'  = DATA STRING (Item) TABLE ePass CHARWIDTH 15;
+
+registeredGTIN 'Зарегистрирован gtin'  = DATA BOOLEAN (Item) TABLE ePass;
+registeredTimeGTIN 'Дата/время проверки gtin'  = DATA DATETIME (Item) TABLE ePass;
+nameGTIN 'Наименование gtin'  = DATA STRING (Item) TABLE ePass;
+errorGTIN 'Ошибка gtin'  = DATA STRING (Item) TABLE ePass CHARWIDTH 15;
+
+error 'Ошибка' (Item i) = TRUE IF (errorGTIN(i) OR errorBarcode(i));
+
+WHEN CHANGED(idBarcode(Item i)) DO {
+    registeredBarcode(i)<- NULL;
+    registeredTimeBarcode(i)<- NULL;
+    nameBarcode(i)<- NULL;
+    errorBarcode(i)<- NULL;
+}
+
+WHEN CHANGED(GTIN(Item i)) DO {
+    registeredGTIN(i)<- NULL;
+    registeredTimeGTIN(i)<- NULL;
+    nameGTIN(i)<- NULL;
+    errorGTIN(i)<- NULL;
+}
+
+dataInSession 'Отм.' = DATA LOCAL BOOLEAN (ItemGroup);
+
+levelParent (ItemGroup group) = GROUP
+    MIN level(group, ItemGroup parent) IF dataInSession(parent);
+
+inParent (ItemGroup group) = TRUE IF levelParent(group);
+
+inSession 'Отм.' (ItemGroup group) = OVERRIDE
+    dataInSession(group),
+    inParent(group);   
+dataInSession 'Отм.' = DATA LOCAL BOOLEAN (Item);
+inSession 'Отм.' (Item item) = OVERRIDE
+    dataInSession(item),
+    inSession(itemGroup(item));
+
+lengthBarcode 'Длина ш/к' = length(idBarcode(Item i));
+lengthGTIN 'Длина GTIN' = length(GTIN(Item i));
+
+FORM ePass 'ePass'
+    TREE skuTree sg = ItemGroup PARENT parent(sg)
+    PROPERTIES (sg) inSession
+    PROPERTIES READONLY order(sg), skuGroupName = name(sg)
+    FILTERGROUP inactive FILTER 'Активные' active(sg) 'F6' DEFAULT
+    ORDERS order(sg), skuGroupName
+    
+    OBJECTS s = Item
+    PROPERTIES(s) inSession
+    PROPERTIES (s) READONLY error, registeredBarcode, registeredTimeBarcode, nameBarcode, errorBarcode , registeredGTIN, registeredTimeGTIN, nameGTIN, errorGTIN 
+    PROPERTIES(s) READONLY id, idBarcode, lengthBarcode, GTIN, lengthGTIN, name, shortNameUOM, nameSkuGroup2, nameSkuGroup3, nameSkuGroup4, nameSkuGroup5
+    FILTERS isParent(sg, s),
+            name(s)
+    ORDERS name(s)
+        
+    FILTERGROUP active
+        FILTER 'Активные' active(s) 'F11' DEFAULT
+;
+DESIGN ePass {
+    OBJECTS {
+        NEW body {
+            horizontal = TRUE;
+            fill = 1;
+            MOVE BOX (TREE skuTree);
+            MOVE BOX(s){
+                fill=3;
+            }
+        }
+    }
+}
+
+//-------------------------- Подключение --------------------------//
+username 'Логин ePass' = DATA STRING[255]();
+password 'Пароль ePass' = DATA STRING[255]() ECHO;
+url 'Путь ePass' = DATA STRING[255](); //v1: http://www.epass.by/BEPTGlobalService v2: https://test.epass.by/ws-openapi
+useV2 'Использовать API 2.0' = DATA BOOLEAN ();
+
+EXTEND FORM integrationData
+    PROPERTIES  urlEPass = url()
+    PROPERTIES () username, password, skipCheckEPass, useV2
+;
+
+DESIGN integrationData {
+    pane {
+        NEW ePass{
+            fill = 1;
+            caption = 'ePass';
+            MOVE PROPERTY (urlEPass);            
+            MOVE PROPERTY (username());
+            MOVE PROPERTY (password());
+            MOVE PROPERTY (skipCheckEPass());
+            MOVE PROPERTY (useV2());
+        }
+    }
+}
+
+//--Запрос токена
+
+GROUP bodyA EXTID 'soapenv:Body';
+GROUP login EXTID 'glob:Login' : bodyA;
+GROUP request : login;
+
+header = DATA LOCAL STRING();
+
+FORM envelopeA FORMEXTID 'soapenv=http://schemas.xmlsoap.org/soap/envelope/:Envelope'
+    PROPERTIES ATTR ='http://globalservice.ws.bept.ids.by/' EXTID 'xmlns:glob'
+    PROPERTIES() header EXTID 'soapenv:Header'
+    PROPERTIES() IN request password, username
+;
+
+//--  Получение токена
+
+errorCode = DATA LOCAL STRING();
+sessiontoken = DATA LOCAL NESTED STRING();
+
+getToken_v1() {
+    LOCAL file = XMLFILE ();
+    LOCAL result = XMLFILE ();
+    EXPORT envelopeA XML TO file;
+    EXTERNAL HTTP POST 'http://' + url() PARAMS file() TO result;
+
+    IMPORT XML ROOT 'header' FROM result() TO () errorCode, sessiontoken;
+
+    IF errorCode() != 'OK' THEN sessiontoken() <- NULL;
+}
+
+
+getToken_v2() {
+    LOCAL result = XMLFILE ();
+    EXPORT JSON FROM login = username(), password = password();
+    TRY {
+        EXTERNAL HTTP POST url()+'/auth/login' PARAMS exportFile() TO result;
+    }
+
+    IMPORT JSON FROM result() TO () errorCode = error, sessiontoken = authToken;
+}
+
+//-- Отсылка GTIN
+GROUP body2 EXTID 'soapenv:Body';
+GROUP getFunctionalnameByGTIN EXTID 'glob:getFunctionalnameByGTIN' : body2;
+GROUP request2 EXTID 'request': getFunctionalnameByGTIN ;
+GROUP header21 EXTID 'header' : request2;
+
+header2 = DATA LOCAL STRING();
+langData = DATA LOCAL STRING();
+lang () = OVERRIDE langData(), 'RU';
+gtin = DATA LOCAL STRING();
+isGTIN = DATA LOCAL BOOLEAN ();
+
+FORM envelope2 FORMEXTID 'soapenv=http://schemas.xmlsoap.org/soap/envelope/:Envelope'
+    PROPERTIES ATTR ='http://globalservice.ws.bept.ids.by/' EXTID 'xmlns:glob'
+    PROPERTIES() header2 EXTID 'soapenv:Header'
+    PROPERTIES() IN request2 lang, gtin
+    PROPERTIES() IN header21 sessiontoken
+;
+
+name = DATA LOCAL STRING();
+
+getFunctionalnameByGTINCustom_v1 'Проверить ePass' (Item i) {
+    LOCAL file = XMLFILE ();
+    LOCAL result = XMLFILE ();       
+    
+    EXPORT envelope2 XML TO file;
+    EXTERNAL HTTP POST 'http://'+url() PARAMS file() TO result;
+    IMPORT XML ROOT 'return' FROM result() TO () errorCode, name;          
+    NEWSESSION NESTED LOCAL {    
+        IF upper(errorCode()) == 'OK' THEN {
+            IF isGTIN() THEN {
+                registeredGTIN(i)<- TRUE;
+                registeredTimeGTIN(i)<- currentDateTime();
+                nameGTIN(i)<- name(); 
+                errorGTIN(i)<- NULL;         
+            } ELSE {
+                registeredBarcode(i)<- TRUE;
+                registeredTimeBarcode(i)<- currentDateTime();
+                nameBarcode(i)<- name();
+                errorBarcode(i)<- NULL;               
+            }             
+        }
+        IF upper(errorCode()) == 'INVALID_GTIN' THEN {
+            IF isGTIN() THEN {
+                registeredGTIN(i)<- NULL;
+                registeredTimeGTIN(i)<- currentDateTime();
+                nameGTIN(i)<- NULL; 
+                errorGTIN(i)<- 'Некорректный GTIN';                     
+            } ELSE {
+                registeredBarcode(i)<- NULL;
+                registeredTimeBarcode(i)<- currentDateTime();
+                nameBarcode(i)<- NULL;
+                errorBarcode(i)<- 'Некорректный ш/к';                 
+            }        
+        }
+        IF upper(errorCode()) == 'INVALID_LANG' THEN {
+            IF isGTIN() THEN {
+                registeredGTIN(i)<- NULL;
+                registeredTimeGTIN(i)<- currentDateTime();
+                nameGTIN(i)<- NULL; 
+                errorGTIN(i)<- 'Неправильный язык';                     
+            } ELSE {
+                registeredBarcode(i)<- NULL;
+                registeredTimeBarcode(i)<- currentDateTime();
+                nameBarcode(i)<- NULL;
+                errorBarcode(i)<- 'Неправильный язык';                 
+            }
+        }                    
+        IF upper(errorCode()) == 'LANG_DONT_EXIST' THEN {
+            IF isGTIN() THEN {
+                registeredGTIN(i)<- TRUE;
+                registeredTimeGTIN(i)<- currentDateTime();
+                nameGTIN(i)<- NULL;  
+                errorGTIN(i)<- NULL;                               
+            } ELSE {
+                registeredBarcode(i)<- TRUE;
+                registeredTimeBarcode(i)<- currentDateTime();
+                nameBarcode(i)<- NULL;
+                errorBarcode(i)<- NULL;                  
+            }       
+        }        
+        IF upper(errorCode()) == 'GTIN_DONT_EXIST' THEN {
+            IF isGTIN() THEN {
+                registeredGTIN(i)<- NULL;
+                registeredTimeGTIN(i)<- currentDateTime();
+                nameGTIN(i)<- NULL; 
+                errorGTIN(i)<- NULL;           
+            } ELSE {
+                registeredBarcode(i)<- NULL;
+                registeredTimeBarcode(i)<- currentDateTime();
+                nameBarcode(i)<- NULL;
+                errorBarcode(i)<- NULL;  
+            }
+        }
+        APPLY NESTED LOCAL;
+    }      
+}
+headersEPass(STRING id) = IF id == 'AUTHTOKEN' THEN sessiontoken();
+
+getFunctionalnameByGTINCustom_v2 'Проверить ePass' (Item i) {
+    LOCAL result = XMLFILE ();
+    EXPORT JSON FROM gtin = gtin();
+    LOCAL mce = STRING ();
+
+    TRY {
+        EXTERNAL HTTP POST url() + '/tradeitem/get/functionalnamebygtin' HEADERS headersEPass PARAMS exportFile() TO result;
+    } CATCH {
+        mce() <- messageCaughtException() IF failedHttp() AND statusHttp() != 400;
+    }
+
+    IMPORT JSON FROM result() TO () errorCode = error, name = functionalName;
+
+    NEWSESSION NESTED LOCAL {
+        IF name() THEN {
+            IF isGTIN() THEN {
+                registeredGTIN(i) <- TRUE;
+                registeredTimeGTIN(i) <- currentDateTime();
+                nameGTIN(i) <- name();
+                errorGTIN(i) <- NULL;
+            } ELSE {
+                registeredBarcode(i) <- TRUE;
+                registeredTimeBarcode(i) <- currentDateTime();
+                nameBarcode(i) <- name();
+                errorBarcode(i) <- NULL;
+            }
+        } ELSE {
+            IF isGTIN() THEN {
+                registeredGTIN(i) <- NULL;
+                registeredTimeGTIN(i) <- currentDateTime();
+                nameGTIN(i) <- NULL;
+                errorGTIN(i) <- OVERRIDE (errorCode() IF errorCode() != 'TRADE_ITEM_NOT_FOUND'), mce();
+            } ELSE {
+                registeredBarcode(i) <- NULL;
+                registeredTimeBarcode(i) <- currentDateTime();
+                nameBarcode(i) <- NULL;
+                errorBarcode(i) <- OVERRIDE (errorCode() IF errorCode() != 'TRADE_ITEM_NOT_FOUND'), mce();
+            }
+        }
+        APPLY;
+    }
+}
+
+checkBarcode 'Проверять' = DATA BOOLEAN (INTEGER);
+
+EXTEND FORM integrationData
+    OBJECTS intB= INTEGER 
+    PROPERTIES READONLY  val 'К-во знаков' = VALUE(intB)
+    PROPERTIES (intB) checkBarcode
+    FILTERS iterate(intB,1,18)
+    FILTERGROUP check
+        FILTER 'Отм' checkBarcode(intB) 'F9' DEFAULT 
+;
+
+checkBarcode8 'Проверять 8-значный шк/gtin' = DATA BOOLEAN ();
+
+migrateCheckBarcode = DATA BOOLEAN ();
+onStarted()+{
+    IF NOT migrateCheckBarcode() THEN NEWSESSION {
+        checkBarcode(INTEGER i)<- TRUE WHERE i==13 OR (i==8 AND checkBarcode8());
+        migrateCheckBarcode()<- TRUE;
+        APPLY;
+    }
+}
+
+isLengthCheckBarcode(Item i) = checkBarcode(length(idBarcode(i))) AND onlyDigits(idBarcode(i));
+isLengthCheckGTIN(Item i) = checkBarcode(length(GTIN(i))) AND onlyDigits(GTIN(i));
+
+isLengthCheck(Item i) = isLengthCheckBarcode(i) OR isLengthCheckGTIN(i);
+
+checkBarcode(Item i) = isLengthCheckBarcode(i) AND (IF skipCheckEPass() THEN NOT registeredTimeBarcode(i) ELSE TRUE);
+checkGTIN(Item i) = isLengthCheckGTIN(i) AND (IF skipCheckEPass() THEN NOT registeredTimeGTIN(i) ELSE TRUE);
+
+
+getFunctionalnameByGTIN 'Проверить ePass' (Item i) {   
+    IF isLengthCheck(i)  THEN {
+        IF (checkBarcode(i) OR checkGTIN(i)) THEN {     
+            NEWSESSION NESTED LOCAL {
+                registeredGTIN(i)<- NULL;
+                registeredTimeGTIN(i)<- NULL;
+                nameGTIN(i)<- NULL; 
+                errorGTIN(i)<- NULL;
+            
+                registeredBarcode(i)<- NULL;
+                registeredTimeBarcode(i)<- NULL;
+                nameBarcode(i)<- NULL;
+                errorBarcode(i)<- NULL;                
+                APPLY NESTED LOCAL ;
+            }
+            
+            IF sessiontoken() THEN {    
+                IF checkGTIN(i) THEN {
+                    isGTIN()<- TRUE;
+                    gtin()<- OVERRIDE STRING (lpad(GTIN(i), 13,'0') IF length(GTIN(i))<13), GTIN(i);
+                    IF useV2() THEN {
+                        getFunctionalnameByGTINCustom_v2(i);
+                    } ELSE {
+                        getFunctionalnameByGTINCustom_v1(i);
+                    }
+                }
+                IF checkBarcode(i) THEN {
+                    isGTIN()<- NULL;
+                    gtin()<- OVERRIDE STRING(lpad(idBarcode(i), 13,'0') IF length(idBarcode(i))<13), idBarcode(i);
+                    IF useV2() THEN {
+                        getFunctionalnameByGTINCustom_v2(i);
+                    } ELSE {
+                        getFunctionalnameByGTINCustom_v1(i);
+                    }                 
+                }                                                  
+            } ELSE {
+                NEWSESSION NESTED LOCAL {
+                    errorBarcode(i)<- (CONCAT ': ', 'ERROR Password', errorCode()) IF checkBarcode(i);
+                    errorGTIN(i)<- (CONCAT ': ', 'ERROR Password', errorCode()) IF checkGTIN(i);
+                    registeredTimeGTIN(i)<- currentDateTime();
+                    registeredTimeBarcode(i)<- currentDateTime();
+                    
+                    APPLY NESTED LOCAL;
+                }
+                MESSAGE 'Ошибка при логине ' + (OVERRIDE errorCode(), 'NULL')  NOWAIT;                    
+            }  
+        }          
+    
+    } ELSE {  
+        IF (idBarcode(i) OR GTIN(i)) THEN {
+            NEWSESSION NESTED LOCAL {
+                IF GTIN(i) THEN {
+                    registeredGTIN(i)<- NULL;
+                    registeredTimeGTIN(i)<- currentDateTime();
+                    nameGTIN(i)<- NULL;
+                    //errorGTIN(i)<- 'GTIN должны состоять из 13' +(CONCAT '',' или 8' IF checkBarcode8(),'' )+' цифр';
+                    errorGTIN(i)<- CONCAT '', 'GTIN должен состоять из: ',(OVERRIDE '('+(GROUP CONCAT STRING (INTEGER t) IF checkBarcode( t),', ' ORDER t)+') цифр', 'ЗНАЧЕНИЕ НЕ ЗАДАНО');
+                }
+                IF idBarcode(i) THEN {
+                    registeredBarcode(i)<- NULL;
+                    registeredTimeBarcode(i)<- currentDateTime();
+                    nameBarcode(i)<- NULL;
+                    //errorBarcode(i)<- 'Штрихкод должны состоять из 13' +(CONCAT '',' или 8' IF checkBarcode8(),'' )+' цифр';
+                    errorBarcode(i)<- CONCAT '', 'Штрихкод должен состоять из: ',(OVERRIDE '('+(GROUP CONCAT STRING (INTEGER t) IF checkBarcode( t),', ' ORDER t)+') цифр', 'ЗНАЧЕНИЕ НЕ ЗАДАНО');
+                }            
+                APPLY NESTED LOCAL ;
+            }
+        }                      
+    }
+}
+
+logout_v2() {
+    TRY {
+        EXTERNAL HTTP POST url() + '/auth/logout' HEADERS headersEPass PARAMS exportFile();
+    }
+}
+
+countSelectAskData 'Количество отмеченых товаров, после которых спрашивать' = DATA INTEGER ();
+countSelectAsk'Количество отмеченых товаров, после которых задавать вопрос' () = OVERRIDE countSelectAskData(), 100;
+EXTEND FORM integrationData
+    PROPERTIES () countSelectAsk
+;
+DESIGN integrationData {
+    ePass{
+        MOVE PROPERTY (countSelectAsk());
+        MOVE BOX(intB){
+            caption = 'К-во знаков для проверки шк/gtin';
+        }
+    }
+}
+getFunctionalnameByGTINSelect 'Проверить ePass' (Item i) {
+
+    IF username() AND password() AND url() THEN {
+        IF useV2() THEN {
+            getToken_v2();
+        } ELSE {
+            getToken_v1();
+        }
+        
+        IF (GROUP SUM 1 IF inSession(Item ii) ) THEN {
+            LOCAL ok = BOOLEAN ();
+            ASK (CONCAT '\n','Отмечено: '+(GROUP SUM 1 IF inSession(Item ii) )+' позиций.','Вы действительно хотите столько товаров проверить?') IF (GROUP SUM 1 IF inSession(Item ii) )>countSelectAsk() DO {
+                ok()<- TRUE;
+            }
+            IF ok() OR NOT ((GROUP SUM 1 IF inSession(Item ii) )>countSelectAsk()) THEN {
+                FOR inSession(Item ii) DO {
+                    getFunctionalnameByGTIN(ii);
+                } 
+                dataInSession(ItemGroup g)<- NULL;   
+                dataInSession(Item g)<- NULL;       
+            }
+    
+        } ELSE {
+            getFunctionalnameByGTIN(i);
+        }
+        
+        IF useV2() THEN {
+            logout_v2();
+        }
+    } ELSE {
+        MESSAGE 'Не задан логин, пароль или путь' NOWAIT;
+    }
+}
+
+
+
+commaBarcodeId 'Список ш/к' = DATA LOCAL ISTRING() CHARWIDTH 30 NOFLEX;
+
+addCommaBarcodeId 'Добавить' ()  { 
+    INPUT s = STRING DO {
+        commaBarcodeId()<- replace(replace(trim(s),' ',','),';',',');
+        IF commaBarcodeId() THEN {
+            ePass.dataInSession(Sku sku) <- TRUE WHERE isWordInCSV(idBarcode(sku), commaBarcodeId());
+        }
+    }
+}
+
+importBar 'Импорт ш/к (xls)' () {
+    INPUT f = EXCELFILE DO {
+        LOCAL bar = STRING (INTEGER);
+        IMPORT XLS NOHEADER FROM f AS EXCELFILE TO bar = A;
+        commaBarcodeId()<- (GROUP CONCAT bar(INTEGER i) IF imported(i), ',' ORDER i );
+        IF commaBarcodeId() THEN {
+            ePass.dataInSession(Sku sku) <- TRUE WHERE isWordInCSV(idBarcode(sku), commaBarcodeId());
+        }        
+    }
+
+}
+
+resetSelect 'Сбросить отмеченные'(){
+    dataInSession(ItemGroup g)<- NULL;   
+    dataInSession(Item g)<- NULL;    
+    commaBarcodeId() <- NULL;   
+}
+
+EXTEND FORM ePass
+    PROPERTIES() TOOLBAR DRAW s commaBarcodeId ON CHANGE addCommaBarcodeId(), importBar, resetSelect
+    PROPERTIES (s) getFunctionalnameByGTINSelect TOOLBAR 
+    FILTERS IF commaBarcodeId() THEN isWordInCSV(idBarcode(s), commaBarcodeId()) ELSE TRUE  
+;
+
+NAVIGATOR {
+    skuNavigator {
+        NEW ePass;
+    }
+}

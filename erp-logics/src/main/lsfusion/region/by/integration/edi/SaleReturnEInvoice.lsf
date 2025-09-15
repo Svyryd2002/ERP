@@ -1,0 +1,209 @@
+MODULE SaleReturnEInvoice;
+
+REQUIRE InvoiceEInvoice, SaleReturnInvoice;
+
+NAMESPACE SaleReturn;
+
+eOperation = DATA Sale.Operation (LegalEntity);
+nameEOperation 'Операция (Продажа-возврат) для электронных накладных' (LegalEntity l) = overName(eOperation(l));
+
+EXTEND FORM legalEntity
+    PROPERTIES (l) SaleReturnInvoiceNameEOperation = nameEOperation;
+
+DESIGN legalEntity {
+    EInvoice {
+        MOVE PROPERTY (SaleReturnInvoiceNameEOperation);
+    }
+}
+
+receiver = DATA Employee (UserInvoice);
+receiver(UserInvoice i) += receiver(i);
+
+nameReceiver 'Приёмщик'(Invoice i) = name(receiver(i));
+
+eInvoiceDetail 'Строка ЭТТН' = DATA EInvoiceDetail (InvoiceDetail);
+numberEInvoiceDetail 'Строка ЭТТН' (InvoiceDetail d) = lineItemNumber(eInvoiceDetail(d));
+
+//prevList (PriceListType t, UserInvoiceDetail d) += WHEN t == priceListType(d) AND eInvoiceDetail(d) THEN lineItemPrice(eInvoiceDetail(d));
+
+filterDate 'Дата' = DATA LOCAL DATE ();
+filterDate (EInvoice i) = deliveryNoteDate(i) == filterDate() OR NOT filterDate();      
+
+filterSupplier = DATA LOCAL LegalEntity ();
+filterSupplier (EInvoice i) = supplier(i)= filterSupplier() OR (i IS EInvoice AND NOT filterSupplier()) OR NOT supplier(i);
+
+filterCustomer = DATA LOCAL LegalEntity ();
+filterCustomer (EInvoice i) = customer(i)= filterCustomer() OR (i IS EInvoice AND NOT filterCustomer()) OR NOT customer(i);
+
+filterStock = DATA LOCAL Stock ();
+filterStock (EInvoice i) = customerStock(i)= filterStock() OR (i IS EInvoice AND NOT filterStock()) OR NOT customerStock(i);
+
+FORM selectEInvoice 'Накладные EDI'
+    PROPERTIES filterDate()
+    
+    OBJECTS ei = EInvoice
+    PROPERTIES(ei) READONLY dateSupplier, numberSupplier, deliveryNoteNumber, nameSupplier, nameCustomer
+    FILTERS filterDate(ei), 
+            filterSupplier(ei),
+            filterCustomer(ei),
+            filterStock(ei),
+            NOT invoice(ei),
+            importedCustomer(ei),
+            overIsReturn(ei)            
+;
+
+DESIGN selectEInvoice {
+    NEW filter {
+        caption = 'Фильтр';
+        MOVE PROPERTY (filterDate());
+    }
+    
+    MOVE BOX(ei);
+    MOVE TOOLBARBOX;
+}
+
+overCopy ABSTRACT LIST ( EInvoice, UserInvoice);
+overCopy  ABSTRACT LIST ( EInvoiceDetail, UserInvoiceDetail);
+copyData(EInvoice ei, Invoice i)  { 
+    invoice(EInvoice e) <- NULL WHERE invoice(e) == i AND NOT isCancel(e);
+    invoice(ei) <- i;
+    number(i) <- deliveryNoteNumber(ei);
+    series(i) <- NULL;
+    operation(i) <- eOperation(supplier(ei)) WHERE eOperation(supplier(ei));
+    supplier(i) <- customer(ei);
+    supplierStock(i) <- customerStock(ei);
+    customer(i) <- supplier(ei);
+    customerStock(i) <- supplierStock(ei);
+    date(i) <- deliveryNoteDate(ei);
+    time(i) <- 00:00;
+    overCopy(ei,i);
+    
+    FOR eInvoice(EInvoiceDetail eid) == eInvoice(i) NEW id = UserInvoiceDetail DO {
+        userInvoice(id) <- i;
+        sku(id) <- OVERRIDE sku(lineItemBuyerID(eid)), skuGTIN(lineItemID(eid)), skuGTIN(ltrim(lineItemID(eid), '0')), sku(lineItemID(eid));
+        quantity(id) <- quantityDespatched(eid);
+        price(id) <- lineItemPrice(eid);
+        VAT(id) <- valueCurrentVAT(country(defaultStock(supplier(ei))), NUMERIC[10,5](valueVAT(eid)));;
+        valueVAT(id) <- NUMERIC[10,5](valueVAT(eid));  
+        invoicePrice(id) <- round2(price(id) * (100 + valueVAT(id))/100);
+        sum(id) <- lineItemAmountWithoutCharges(eid) WHERE isEDI(ei);
+        VATSum(id) <- lineItemAmountCharges(eid) WHERE isEDI(ei);
+        invoiceSum(id) <- lineItemAmount(eid) WHERE isEDI(ei);
+        eInvoiceDetail(id) <- eid;
+        
+        overCopy(eid,id); 
+    }
+}
+
+overImportFromEInvoice  ABSTRACT LIST (UserInvoice);
+importFromEInvoice 'Импорт из накладной EDI' (UserInvoice i)  { 
+    IF isPosted(i) THEN {
+        MESSAGE 'Вы пытаетесь импортировать в проведенный документ. Распроведите его.';
+        RETURN;
+    }
+    
+    filterDate() <- date(i);
+    filterSupplier() <- customer(i);
+    filterCustomer() <- supplier(i);    
+    filterStock() <- supplierStock(i);
+    
+    DIALOG selectEInvoice OBJECTS ei INPUT DO {
+        IF ei THEN {
+            copyData(ei,i);
+            overImportFromEInvoice(i);
+        }  
+    }
+}
+
+FORM dialogEInvoiceSupplier 'Выбор электронной накладной'
+    OBJECTS i = EInvoice
+    PROPERTIES(i) READONLY dateSupplier, numberSupplier, deliveryNoteNumber, nameSupplier, nameCustomer, nameCustomerStock
+    FILTERS importedCustomer(i)
+    FILTERS overIsReturn(i)
+;
+@extendFormFilterAccessStock(dialogEInvoiceSupplier, i, dialogEInvoiceSupplier, supplierStock, Company);
+
+overChangeEInvoiceSupplier ABSTRACT LIST (EInvoice, UserInvoice);
+
+changeEInvoiceSupplier(Invoice in) {
+    DIALOG dialogEInvoiceSupplier OBJECTS i = eInvoice(in) NULL INPUT NULL DO {
+        invoice(EInvoice e) <- NULL WHERE e == eInvoice(in) AND NOT isCancel(e);
+        invoice(i) <- in;
+        overChangeEInvoiceSupplier(i,in);
+    }
+}
+
+EXTEND FORM userInvoice 
+    PROPERTIES READONLYIF exportedCustomer(eInvoice(i)) numberEInvoice(i) ON CHANGE changeEInvoiceSupplier(i)
+    PROPERTIES(i) READONLYIF exportedCustomer(eInvoice(i)) importFromEInvoice, nameReceiver
+;
+
+DESIGN userInvoice {
+    import {
+        NEW importEDI {
+            caption = 'Накладная EDI';
+            flex = 1;
+            horizontal = TRUE;
+            MOVE PROPERTY(numberEInvoice(i));
+            MOVE PROPERTY(nameReceiver(i));
+            MOVE PROPERTY(importFromEInvoice(i));
+        }
+    }
+}
+
+signAndSendBlrapnCustomerEDI 'Подписать и отправить извещение о прочтении (покупатель)'(Invoice i)  { 
+    NEWSESSION {
+        in(EInvoice e) <- e = eInvoice(i);
+        signAndSendBlrapnCustomerEDI();
+        in(EInvoice e) <- NULL;
+    }
+}
+signAndSendCustomerEDI 'Подписать и отправить (покупатель)'(Invoice i)  { 
+    NEWSESSION {
+        in(EInvoice e) <- e = eInvoice(i);
+        signAndSendCustomerEDI();
+        in(EInvoice e) <- NULL;
+    }
+}
+signAndSendNoticeCustomerEDI 'Подписать и отправить уведомление об изменении (покупатель)'(Invoice i)  { 
+    NEWSESSION {
+        in(EInvoice e) <- e = eInvoice(i);
+        signAndSendNoticeCustomerEDI();
+        in(EInvoice e) <- NULL;
+    }
+}
+
+hideSignAndSendBlrapnCustomerEDI = ABSTRACT BOOLEAN (Invoice);
+hideSignAndSendCustomerEDI = ABSTRACT BOOLEAN (Invoice);
+hideSignAndSendNoticeCustomerEDI = ABSTRACT BOOLEAN (Invoice);
+
+EXTEND FORM invoices
+    PROPERTIES READONLY numberEInvoice = numberEInvoice(i), statusDescription = statusDescription(i) BACKGROUND backgroundStatusDescription(i)
+    PROPERTIES numberEInvoice(i) SHOWIF eInvoice(i) PANEL READONLY,
+               signAndSendBlrapnCustomerEDI(i) SHOWIF (eInvoice(i) AND NOT exportedBlrapnCustomer(eInvoice(i)) AND importedCustomer(eInvoice(i)) AND NOT hideSignAndSendBlrapnCustomerEDI(i)),
+               signAndSendCustomerEDI(i) SHOWIF (eInvoice(i) AND NOT exportedCustomer(eInvoice(i)) AND NOT exportedNoticeCustomer(eInvoice(i)) AND NOT hideSignAndSendCustomerEDI(i)),
+               signAndSendNoticeCustomerEDI(i) SHOWIF (eInvoice(i) AND NOT exportedCustomer(eInvoice(i)) AND NOT exportedNoticeCustomer(eInvoice(i)) AND NOT hideSignAndSendNoticeCustomerEDI(i) AND NOT useECriditNote(customer(i))),
+               statusDescription(i) SHOWIF eInvoice(i) PANEL
+;
+
+DESIGN invoices {
+    printTabScroll {
+        NEW tabConsignment{
+            tabbed = TRUE;
+            MOVE printTab {caption = 'Накладная';};
+            NEW eInvoice {
+                caption = 'Электронная накладная';
+                NEW createEI {
+                    horizontal = TRUE;
+                    MOVE PROPERTY(numberEInvoice(i));
+                    MOVE PROPERTY(signAndSendBlrapnCustomerEDI(i));
+                    MOVE PROPERTY(signAndSendCustomerEDI(i));
+                    MOVE PROPERTY(signAndSendNoticeCustomerEDI(i));
+                    MOVE PROPERTY(statusDescription(i));
+                }
+            }
+        }
+    }    
+}
+
+skipNumberCheck(Invoice i) += IF (GROUP SUM 1 IF invoice(EInvoice ei) == i) THEN TRUE;

@@ -1,0 +1,330 @@
+MODULE WBBalance;
+
+REQUIRE WBStockMapping, WBItemMapping, Item;
+
+NAMESPACE WB;
+
+multipleStocks 'Несколько складов' = DATA LOCAL BOOLEAN ();
+singleStock = NOT multipleStores();
+
+currentBalanceSize 'Текущий остаток в ERP' (Size s, Warehouse w) = GROUP SUM currentBalance(item(s), Stock.Stock st) IF in(w, st);
+currentBalanceSizeWB 'Загруженный остаток на WB' = DATA NUMERIC[16,5] (Size, Warehouse);
+currentBalanceItem 'Текущий остаток в ERP' = GROUP SUM currentBalanceSize((Size s), Warehouse w) BY itemWB(s), w;
+currentBalanceItemWB 'Загруженный остаток на WB' = GROUP SUM currentBalanceSizeWB((Size s), Warehouse w) BY itemWB(s), w;
+
+exportBalance (Item i, Warehouse w) = OVERRIDE currentBalanceItem(i, w) IF currentBalanceItem(i, w) >= minExportBalance(i), 0;
+overCurrentBalanceSize (Size s, Warehouse w) = OVERRIDE
+    currentBalanceSize(s, w) IF currentBalanceItem(itemWB(s), w) >= minExportBalance(itemWB(s)), 0;
+
+//https://marketplace-api.wildberries.ru/api/v3/stocks/{warehouseId}
+updateBalanceItems 'Обновить(загрузить) остатки товаров на WB' (Warehouse w) {
+    NEWSESSION {
+        IF (GROUP SUM 1 IF in(w, Stock.Stock st)) THEN {
+            FOR Item i IS Item AND NOT exportBalance(i, w) == currentBalanceItemWB(i, w) DO {
+                setHttpHeadersIS();
+                LOCAL messageStock = STRING ();
+                LOCAL response = FILE();
+                LOCAL error = STRING ();
+                LOCAL statusText = STRING ();
+                LOCAL status = STRING ();
+                errorText(w) <- NULL WHERE error(w);
+                error(w) <- NULL WHERE error(w);
+    
+                logToFile('WB', 'PUT: ' + url(CategoryRequest.marketplace) + '/api/v3/stocks');
+                EXPORT JSON FROM 'sku' = barcodePrimary(Size s), 'amount' = overCurrentBalanceSize(s, w) WHERE itemWB(s) == i;
+    
+                fileToString(exportFile());
+                resultString() <- '\{"stocks":' + resultString() + '\}';
+                stringToFile(resultString(), 'UTF-8', 'json');
+    
+                TRY {
+                    EXTERNAL HTTP PUT url(CategoryRequest.marketplace) + '/api/v3/stocks/' + id(w) HEADERS httpHeaders PARAMS resultFile() TO response;
+                    fileToString(response());
+                    logToFile('WB', resultString());
+                    IMPORT importError JSON FROM response();
+                    IF statusHttp() >= 200 AND statusHttp() < 300 THEN {
+                        currentBalanceSizeWB(Size s, w) <- OVERRIDE currentBalanceSize(s, w), 0 WHERE itemWB(s) == i;
+                    }
+                    messageStock() <- messageStatusHTTP(STRING(statusHttp()));
+                } CATCH {
+                    logToFile('WB', messageCaughtException());
+                    IF statusHttp() == 400 OR statusHttp() == 403 OR statusHttp() == 404 OR statusHttp() == 406 OR statusHttp() == 409 THEN {
+                        IMPORT importError JSON FROM response();
+                        extraDescriptionStatusHTTP() <- 'Остатки товаров не обновлены: ' + message();
+                        error(w) <- TRUE;
+                        errorText(w) <- OVERRIDE message(), statusText();
+                    }
+                    messageStock() <- CONCAT '\n', messageStatusHTTP(STRING(statusHttp())), messageCaughtException();
+                } FINALLY {
+                    afterSendRequestIS();
+                    MESSAGE '<h3>Обновление остатов товаров</h3>' NOWAIT;
+                    MESSAGE messageStock() NOWAIT;
+                    APPLY;
+                }
+            } ELSE {
+                MESSAGE 'Нет необходимости для обновления остатков товаров';
+            }
+        } ELSE {
+            MESSAGE 'К собственному складу на WB не привязан ни один склад компании. Для обновления остатка создайте связь.' NOWAIT;
+        }
+    }
+}
+
+// https://marketplace-api.wildberries.ru/api/v3/stocks/{warehouseId}
+deleteBalanceItems 'Удалить остатки товаров на WB' (Warehouse w) {
+    NEWSESSION {
+        IF (GROUP SUM 1 IF in(w, Stock.Stock st)) THEN {        
+            FOR Item i IS Item AND currentBalanceItemWB(i, w) DO {
+                setHttpHeadersIS();
+                LOCAL messageStock = STRING ();
+                LOCAL response = FILE();
+                LOCAL error = STRING ();
+                LOCAL statusText = STRING ();
+                LOCAL status = STRING ();
+                errorText(w) <- NULL WHERE error(w);
+                error(w) <- NULL WHERE error(w);
+    
+                logToFile('WB', 'DELETE: ' + url(CategoryRequest.marketplace) + '/api/v3/stocks');
+                EXPORT JSON FROM 'value' = barcodePrimary(Size s) WHERE itemWB(s) == i;
+    
+                fileToString(exportFile());
+                resultString() <- '\{"skus":' + replace(resultString(), '\n', '') + '\}';
+                stringToFile(resultString(), 'UTF-8', 'json');
+    
+                TRY {
+                    EXTERNAL HTTP DELETE url(CategoryRequest.marketplace) + '/api/v3/stocks/' + id(w) HEADERS httpHeaders PARAMS resultFile() TO response;
+                    fileToString(response());
+                    logToFile('WB', resultString());
+                    IMPORT importError JSON FROM response();
+                    IF statusHttp() >= 200 AND statusHttp() < 300 THEN {
+                        currentBalanceSizeWB(Size s, w) <- NULL WHERE itemWB(s) == i;
+                    }
+                    messageStock() <- messageStatusHTTP(STRING(statusHttp()));
+                } CATCH {
+                    logToFile('WB', messageCaughtException());
+                    IF statusHttp() == 400 OR statusHttp() == 403 OR statusHttp() == 404 OR statusHttp() == 409 THEN {
+                        IMPORT importError JSON FROM response();
+                        extraDescriptionStatusHTTP() <- 'Остатки товаров не удалены: ' + message();
+                        error(w) <- TRUE;
+                        errorText(w) <- OVERRIDE message(), statusText();
+                    }
+                    messageStock() <- CONCAT '\n', messageStatusHTTP(STRING(statusHttp())), messageCaughtException();
+                } FINALLY {
+                    afterSendRequestIS();
+                    MESSAGE '<h3>Удаление остатов товаров</h3>' NOWAIT;
+                    MESSAGE messageStock() NOWAIT;
+                    APPLY;
+                }
+            } ELSE {
+                MESSAGE 'Остатки товаров уже удалены';
+            }
+        } ELSE {
+            MESSAGE 'К собственному складу на WB не привязан ни один склад компании. Для удаления остатка создайте связь.' NOWAIT;
+        }
+    }
+}
+
+deleteBalanceItem 'Удалить остатки товара на WB' (Warehouse w, Item i) {
+    NEWSESSION {
+        IF (GROUP SUM 1 IF in(w, Stock.Stock st)) THEN {        
+            IF currentBalanceItemWB(i, w) THEN {
+                setHttpHeadersIS();
+                LOCAL messageStock = STRING ();
+                LOCAL response = FILE();
+                LOCAL error = STRING ();
+                LOCAL statusText = STRING ();
+                LOCAL status = STRING ();
+                errorText(w) <- NULL WHERE error(w);
+                error(w) <- NULL WHERE error(w);
+    
+                logToFile('WB', 'DELETE: ' + url(CategoryRequest.marketplace) + '/api/v3/stocks');
+                EXPORT JSON FROM 'value' = barcodePrimary(Size s) WHERE itemWB(s) == i;
+    
+                fileToString(exportFile());
+                resultString() <- '\{"skus":' + replace(resultString(), '\n', '') + '\}';
+                stringToFile(resultString(), 'UTF-8', 'json');
+    
+                TRY {
+                    EXTERNAL HTTP DELETE url(CategoryRequest.marketplace) + '/api/v3/stocks/' + id(w) HEADERS httpHeaders PARAMS resultFile() TO response;
+                    fileToString(response());
+                    logToFile('WB', resultString());
+                    IMPORT importError JSON FROM response();
+                    IF statusHttp() >= 200 AND statusHttp() < 300 THEN {
+                        currentBalanceSizeWB(Size s, w) <- NULL WHERE itemWB(s) == i;
+                    }
+                    messageStock() <- messageStatusHTTP(STRING(statusHttp()));
+                } CATCH {
+                    logToFile('WB', messageCaughtException());
+                    IF statusHttp() == 400 OR statusHttp() == 403 OR statusHttp() == 404 OR statusHttp() == 409 THEN {
+                        IMPORT importError JSON FROM response();
+                        extraDescriptionStatusHTTP() <- 'Остатки товаров не удалены: ' + message();
+                        error(w) <- TRUE;
+                        errorText(w) <- OVERRIDE message(), statusText();
+                    }
+                    messageStock() <- CONCAT '\n', messageStatusHTTP(STRING(statusHttp())), messageCaughtException();
+                } FINALLY {
+                    afterSendRequestIS();
+                    MESSAGE '<h3>Удаление остатов выбранного товара</h3>' NOWAIT;
+                    MESSAGE messageStock() NOWAIT;
+                    APPLY;
+                }
+            } ELSE {
+                MESSAGE 'Остатки выбранного товара уже удалены';
+            }
+        } ELSE {
+            MESSAGE 'К собственному складу на WB не привязан ни один склад компании. Для удаления остатка создайте связь.' NOWAIT;
+        }
+    }
+}
+
+amount = DATA LOCAL NUMERIC(INTEGER);
+sku = DATA LOCAL STRING(INTEGER);
+
+FORM importBalanceItems
+
+    OBJECTS stocks = INTEGER
+    PROPERTIES(stocks) amount, sku;
+
+// https://marketplace-api.wildberries.ru/api/v3/stocks/{warehouseId}
+postBalanceItems 'Получить остатки товаров с WB' (Warehouse w) {
+    NEWSESSION {
+        IF (GROUP SUM 1 IF in(w, Stock.Stock st)) THEN {
+            FOR Item i IS Item DO {
+                setHttpHeadersIS();
+                LOCAL messageStock = STRING ();
+                LOCAL response = FILE();
+                LOCAL error = STRING ();
+                LOCAL statusText = STRING ();
+                LOCAL status = STRING ();
+                errorText(w) <- NULL WHERE error(w);
+                error(w) <- NULL WHERE error(w);
+
+                logToFile('WB', 'POST: ' + url(CategoryRequest.marketplace) + '/api/v3/stocks');
+                EXPORT JSON FROM 'value' = barcodePrimary(Size s) WHERE itemWB(s) == i;
+
+                fileToString(exportFile());
+                resultString() <- '\{"skus":' + replace(resultString(), '\n', '') + '\}';
+                stringToFile(resultString(), 'UTF-8', 'json');
+
+                TRY {
+                    EXTERNAL HTTP POST url(CategoryRequest.marketplace) + '/api/v3/stocks/' + id(w) HEADERS httpHeaders PARAMS resultFile() TO response;
+                    fileToString(response());
+                    logToFile('WB', resultString());
+                    IMPORT importError JSON FROM response();
+                    IMPORT importBalanceItems JSON FROM response();
+                    IF statusHttp() >= 200 AND statusHttp() < 300 THEN {
+                        FOR INTEGER j = [GROUP MAX INTEGER i1 BY sku(i1)](STRING id) AND barcodePrimary(Size s) == id AND itemWB(s) == i INLINE DO {
+                            currentBalanceSizeWB(s, w) <- amount(j);
+                        }
+                    }
+                    messageStock() <- messageStatusHTTP(STRING(statusHttp()));
+                } CATCH {
+                    logToFile('WB', messageCaughtException());
+                    IF statusHttp() == 400 OR statusHttp() == 403 OR statusHttp() == 404 OR statusHttp() == 409 THEN {
+                        IMPORT importError JSON FROM response();
+                        extraDescriptionStatusHTTP() <- 'Остатки товаров не получены: ' + message();
+                        error(w) <- TRUE;
+                        errorText(w) <- OVERRIDE message(), statusText();
+                    }
+                    messageStock() <- CONCAT '\n', messageStatusHTTP(STRING(statusHttp())), messageCaughtException();
+                } FINALLY {
+                    afterSendRequestIS();
+                    MESSAGE '<h3>Получение остатов товаров</h3>' NOWAIT;
+                    MESSAGE messageStock() NOWAIT;
+                    APPLY;
+                }
+            } ELSE {
+                MESSAGE 'Нет товаров для получения остатков';
+            }
+        } ELSE {
+            MESSAGE 'К собственному складу на WB не привязан ни один склад компании. Для получения остатка создайте связь.' NOWAIT;
+        }    
+    }
+}
+
+FORM WBPricesBalances 'Цены и остатки'
+    PROPERTIES() multipleStores
+
+    OBJECTS warehouse = Warehouse PANEL
+    PROPERTIES(warehouse) name SELECTOR SHOWIF singleStore()
+    PROPERTIES(warehouse) READONLY SHOWIF singleStore() error BACKGROUND RGB(255, 51, 51) IF error(warehouse), errorText SHOWIF error(warehouse) AND singleStore()
+    PROPERTIES(warehouse) SHOWIF singleStore() updateBalanceItems, deleteBalanceItems, postBalanceItems    
+
+    OBJECTS wi=(w = Warehouse, i = Item)
+    PROPERTIES(w) READONLY SHOWIF multipleStores() name
+    PROPERTIES(w) READONLY SHOWIF multipleStores() error BACKGROUND RGB(255, 51, 51) IF error(w), errorText SHOWIF multipleStores()
+    PROPERTIES(w) SHOWIF multipleStores() GRID updateBalanceItems, deleteBalanceItems, postBalanceItems
+
+    FILTERS IF multipleStores() THEN w IS Warehouse ELSE w == warehouse
+    
+    PROPERTIES(i) READONLY isTrash, id, name, nmID, imtID, nameItems
+    PROPERTIES(i) NEWSESSION EDIT
+
+    PROPERTIES READONLY currentBalanceItem(i, w), currentBalanceItemWB(i, w)
+    PROPERTIES(w, i) GRID deleteBalanceItem
+    FILTERGROUP balance
+        FILTER 'С расходением' (currentBalanceItem(i, w) OR currentBalanceItemWB(i, w)) AND NOT currentBalanceItem(i, w) == currentBalanceItemWB(i, w)
+        FILTER 'С остатком на WB' currentBalanceItemWB(i, w)
+        FILTER 'С остатком на складе компании' currentBalanceItem(i, w)
+
+    OBJECTS s = Size
+    PROPERTIES(s) READONLY chrtID, techSize, wbSize, skus, barcodePrimary, nameItem
+    PROPERTIES READONLY currentBalanceSize(s,w), currentBalanceSizeWB(s, w)
+    FILTERS itemWB(s) == i
+
+    OBJECTS b = Barcode
+    PROPERTIES id(b) READONLY, primary(b) ON CHANGE changePrimary(b, s)
+    FILTERS size(b) == s
+;
+
+DESIGN WBPricesBalances {
+    OBJECTS {
+        NEW tabbed {
+            fill = 1;
+            tabbed = TRUE;
+            NEW items {
+                fill = 1;
+                caption = 'Цены и остатки';
+                NEW stockContainer{
+                    NEW stockPanelContainer{
+                        NEW actionRow1{
+                            horizontal = TRUE;
+                            MOVE PROPERTY(multipleStores());
+                            MOVE PROPERTY(name(warehouse));
+                            MOVE PROPERTY(updateBalanceItems(warehouse));
+                            MOVE PROPERTY(deleteBalanceItems(warehouse));
+                            MOVE PROPERTY(postBalanceItems(warehouse));
+                        }
+                        NEW actionRow2{
+                            horizontal = TRUE;
+                            MOVE PROPERTY(error(warehouse));
+                        }
+                    }
+                    NEW errorContainer{
+                        align = STRETCH;
+                        caption = 'Текст ошибки';
+                        MOVE PROPERTY(errorText(warehouse)) {
+                            caption = '';
+                            align = STRETCH;
+                            height = 50;
+                            fontSize = 14;
+                        }
+                    }
+                }                
+                MOVE BOX(wi) { fill = 3; }
+                NEW containerSB {
+                    horizontal = TRUE;
+                    align = STRETCH;
+                    MOVE BOX(s){ fill = 3; };
+                    MOVE BOX(b){ fill = 1; };
+                }
+            }
+        }
+    }
+}
+
+NAVIGATOR {
+    WBNavigator {
+        NEW WBPricesBalances;
+    }
+}

@@ -1,0 +1,134 @@
+MODULE PurchaseReturnManufacturingPrice;
+
+REQUIRE PurchaseReturnInvoice, PurchaseManufacturingPrice, OrderManufacturingPrice;
+
+NAMESPACE PurchaseReturn;
+
+//---------------------------------Цена изготовителя ----------------------------------//
+
+//----------------------------- Накладная -------------------------//
+
+@defineDocumentInterfaceProperty (order, showManufacturingPrice, 'Цена изготовителя');
+@deriveDocumentOperationProperty(UserOrder, showManufacturingPrice);
+
+@defineDocumentInterfaceDetailPriceCustomPrefix(orderDetail, manufacturing, ' изготовителя');
+manufacturingPrice[Order.OrderDetail](OrderDetail d) += manufacturingPrice(d);
+@defineDocumentInterfaceDetailInclVATCustomPrefix (orderDetail);
+includeVAT(UserOrderDetail detail) <-  fixedPrice(sku(detail)) WHEN CHANGED (sku(detail));
+@defineDocumentInterfaceDetailMPVATCustomPrefix (orderDetail, manufacturing, );
+
+@deriveDocumentDetailPriceSystemLedgerPriceListTypeBatchExtra(userOrder, manufacturingPriceStockPriceListType, manufacturing, sku, customerStock);
+
+wholesaleMarkup 'Оптовая надбавка (от цены изг.)' (OrderDetail detail) = NUMERIC[17,5](round2([ ((X*100.0)/Y-100.0)](price(detail),manufacturingMVATPrice(detail) IF manufacturingMVATPrice(detail) != 0.0)));
+wholesaleMarkup 'Оптовая надбавка (от цены изг.)' (UserOrderDetail detail) = round2([ ((X*100.0)/Y-100.0)](price(detail),manufacturingMVATPrice(detail) IF manufacturingMVATPrice(detail) != 0.0 ));
+wholesaleMarkup(OrderDetail d) += wholesaleMarkup(d);
+
+@defineDocumentInterfaceDetailDataSumPrefix (order, manufacturing, ' изготовителя'); // объявляем сумму изготовителя
+@deriveDocumentDetailSumPrefix(userOrder, manufacturing, currency, quantity); // записываем сумму изготовителя
+
+@defineDocumentInterfaceHeaderItemSum (order, manufacturing, manufacturing);
+
+//overChangeManufacturingPriceUserOrderDetail  ABSTRACT LIST ( OrderDetail);
+//changeManufacturingPriceUserOrderDetail (detail) = (detail) {
+//  REQUEST NUMERIC[16,4] INPUT;
+//  IF requestedNumeric() THEN {
+//      manufacturingPriceUserOrderDetail(detail) <- requestedNumeric();   
+//      overChangeManufacturingPriceUserOrderDetail(detail);
+//  }
+//}
+
+EXTEND FORM userOrder
+    PROPERTIES(o)  showManufacturingPrice
+    PROPERTIES(d)  SHOWIF showManufacturingPrice(o) AFTER invoiceSum(d)  
+                   manufacturingPrice, // ON CHANGE changeManufacturingPriceUserOrderDetail(d)
+                   wholesaleMarkup READONLY, 
+                   includeVAT, manufacturingSum
+
+;
+DESIGN userOrder {
+    headerExtraParams {
+        NEW headerManufacturing {
+            caption = 'Цена изготовителя';
+            MOVE PROPERTY(showManufacturingPrice(o));
+        }
+    }
+}
+
+EXTEND FORM orders
+    PROPERTIES(d) READONLY  SHOWIF showManufacturingPrice(o) AFTER invoiceSum(d) 
+                  manufacturingPrice, wholesaleMarkup, includeVAT, manufacturingSum
+;
+
+//----------------------------- Накладная -------------------------//
+@defineDocumentInterfaceProperty (invoice, showManufacturingPrice, 'Цена изготовителя');
+
+// -- Операция
+@deriveDocumentOperationProperty(UserInvoice, showManufacturingPrice);
+
+@defineDocumentInterfaceDetailPriceCustomPrefix(invoiceDetail, manufacturing, ' изготовителя');
+@defineDocumentInterfaceDetailInclVATCustomPrefix (invoiceDetail);
+includeVAT(UserInvoiceDetail detail) <-  fixedPrice(sku(detail)) WHEN CHANGED (sku(detail));
+
+@defineDocumentInterfaceDetailMPVATCustomPrefix (invoiceDetail, manufacturing, );
+                                                         
+prevListSkuManufacturingPrice = ABSTRACT VALUE NUMERIC[16,4] (UserInvoiceDetail);
+prevListBatchManufacturingPrice = ABSTRACT VALUE NUMERIC[16,4] (UserInvoiceDetail);
+
+prevListBatchManufacturingPrice(UserInvoiceDetail detail) += prevPriceB(SystemLedgerPriceListType.manufacturingPriceStockPriceListType,
+                                                                                                       batch(detail),
+                                                                                                       customerStock(detail),
+                                                                                                       dateTime(detail));
+prevListSkuManufacturingPrice(UserInvoiceDetail detail) += prevPriceB(SystemLedgerPriceListType.manufacturingPriceStockPriceListType,
+                                                                                             sku(detail),
+                                                                                             customerStock(detail),
+                                                                                             dateTime(detail));
+
+WHEN LOCAL FORMS userInvoice CHANGED(sku(UserInvoiceDetail detail)) OR CHANGED(customerStock(detail)) OR CHANGED(dateTime(detail)) OR CHANGED(batch(detail)) OR CHANGED(invoiceDetail(detail)) DO {
+    manufacturingPrice (detail)  <- round2(IF invoiceDetail(detail) THEN manufacturingPrice(invoiceDetail(detail)) ELSE
+                                                (IF batch(detail)    
+                                                    THEN prevListBatchManufacturingPrice(detail)
+                                                    ELSE prevListSkuManufacturingPrice(detail)));
+}
+
+@defineDocumentInterfaceDetailDataSumPrefix (invoice, manufacturing, ' изготовителя'); // объявляем сумму изготовителя
+@deriveDocumentDetailSumPrefix(userInvoice, manufacturing, currency, quantity); // записываем сумму изготовителя
+
+calcDiscountManufacturingSum (UserInvoiceDetail detail) = manufacturingSum(detail) - sum(detail);
+discountManufacturingSum 'Скидка от цены изг. (сумма)' (UserInvoiceDetail detail) = calcDiscountManufacturingSum(detail) IF calcDiscountManufacturingSum(detail) > 0.0;
+
+calcDiscountManufacturingSum (InvoiceDetail detail) = manufacturingSum(detail) - sum(detail);
+discountManufacturingSum 'Скидка от цены изг. (сумма)' (InvoiceDetail detail) = calcDiscountManufacturingSum(detail) IF calcDiscountManufacturingSum(detail) > 0.0;
+
+@defineDocumentInterfaceHeaderItemSum (invoice, discountManufacturing, discountManufacturing);
+@defineDocumentInterfaceHeaderItemSum (invoice, manufacturing, manufacturing);
+
+backgroundManufacturing 'Цвет' (Invoice invoice) = RGB(240, 240, 224) IF invoice IS Invoice;
+overBackgroundManufacturing 'Цвет'  (d)= ABSTRACT CASE COLOR (InvoiceDetail);
+backgroundManufacturing (InvoiceDetail d) = OVERRIDE overBackgroundManufacturing(d), backgroundManufacturing(invoice(d));
+
+EXTEND FORM userInvoice
+    PROPERTIES(i) showManufacturingPrice BACKGROUND backgroundManufacturing(i)
+    PROPERTIES(d) SHOWIF showManufacturingPrice(i) AFTER invoiceSum(d) BACKGROUND backgroundManufacturing(d)
+                  manufacturingPrice, includeVAT, manufacturingSum 
+;
+DESIGN userInvoice {
+    headerExtraParams {
+        NEW headerManufacturing {
+            caption = 'Цена изготовителя';
+            MOVE PROPERTY(showManufacturingPrice(i));
+        }
+    }
+}
+
+EXTEND FORM invoices
+    PROPERTIES(d) READONLY SHOWIF showManufacturingPrice(i) AFTER invoiceSum(d) BACKGROUND backgroundManufacturing(d) 
+                  manufacturingPrice, includeVAT, manufacturingSum 
+;
+
+// цены в подборе
+@extendFormDocumentPriceSku(userOrder, manufacturingPriceStockPriceListType, customerStock, ' изготовителя', userOrder, o, is);
+@extendFormDocumentPriceBatch(userOrder, manufacturingPriceStockPriceListType, customerStock, ' изготовителя', userOrder, o, is);
+
+@extendFormDocumentPriceSku(userInvoice, manufacturingPriceStockPriceListType, customerStock, ' изготовителя', userInvoice, i, showManufacturingPrice);
+@extendFormDocumentPriceBatch(userInvoice, manufacturingPriceStockPriceListType, customerStock, ' изготовителя', userInvoice, i, showManufacturingPrice);
+

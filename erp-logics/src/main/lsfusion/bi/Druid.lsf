@@ -1,0 +1,289 @@
+MODULE Druid;
+
+REQUIRE Utils, Time, Authentication, LogTools;
+
+@defineLogRotate(druid, 5, weekly);
+
+host 'Хост для подключения' = DATA STRING[100] ();
+port 'Порт для подключения' = DATA STRING[10] ();
+overPort 'Порт для подключения' = OVERRIDE port(), '8082';
+druid2023 'Druid v2023+' = DATA BOOLEAN ();
+
+maxRowCount 'Максимальное количество записей' = DATA INTEGER ();
+approximateDistinct 'Использовать приблизительное значение для COUNT DISTINCT' = DATA BOOLEAN ();
+// ----------------- Загрузка данных ------------------- //
+
+exportDirectory 'Путь для экспорта файлов' = DATA STRING[500] ();
+// file:///mnt/backup/csv/
+// ftp://ftpuser:f7y45cnb@195.201.124.251:21/csv/
+
+importDirectory 'Путь для импорта файлов' = DATA STRING[500] ();
+// /mnt/backup/csv/
+
+
+EXTEND FORM integrationData
+    PROPERTIES host(), overPort(), druid2023(), maxRowCount(), approximateDistinct(), exportDirectory(), importDirectory()
+    
+    OBJECTS dates = (druidFrom = DATE, druidTo = DATE) PANEL
+    PROPERTIES druidFrom 'С' = VALUE(druidFrom), druidTo 'По' = VALUE(druidTo)
+;
+
+DESIGN integrationData {
+    pane {
+        NEW druid {
+            caption = 'Druid';
+            NEW connect {
+                horizontal = TRUE; 
+                MOVE PROPERTY(host());
+                MOVE PROPERTY(overPort());
+                MOVE PROPERTY(druid2023());
+            }
+            MOVE PROPERTY(maxRowCount());
+            MOVE PROPERTY(approximateDistinct());
+            MOVE PROPERTY(exportDirectory());
+            MOVE PROPERTY(importDirectory());
+            
+            MOVE BOX(dates);
+        }
+    }
+} 
+
+runImportTask(STRING[100] id, STRING[100] file, DATE date)  { 
+    LOCAL template = FILE();
+    TRY {
+        READ 'file://bi/' + file + '.json' TO template;
+    } CATCH {
+        readResource('/bi/' + file + (IF druid2023() THEN '_n' ELSE '') + '.json');
+        template() <- resourceFile();
+    }
+    fileToString(template(), 'UTF-8');
+    
+    LOCAL requestString = TEXT ();
+    requestString() <- replace(replace(resultString(), '<DIRECTORY>', importDirectory()),
+                                                       '<FILE>', id + date + '.csv');
+    logToFile('druid', (CONCAT ' ', 'Run import task', requestString()));
+    stringToFile(requestString(), 'UTF-8', 'json');
+    
+    LOCAL result = FILE();
+    TRY {
+        EXTERNAL HTTP 'http://' + host() + ':8090/druid/indexer/v1/task' PARAMS resultFile() TO result;
+    } CATCH {
+        fileToString(result());
+        LOCAL error = TEXT();
+        error() <- CONCAT '\n', 'Ошибка при загрузке в Druid : ', messageCaughtException(), resultString();
+        logToFile('druid', error());
+        throwException(error());
+    }
+}
+
+ingestBatch (STRING[100] id, DATE date)  { 
+    logToFile('druid', '' + currentDateTime() + ' Started WRITE to ' + exportDirectory() + id + date);
+    WRITE exportFile() TO exportDirectory() + id + date;
+    logToFile('druid', '' + currentDateTime() + 'Ended WRITE ');
+    
+    runImportTask(id, id, date);
+}
+
+ingestBatch (STRING[100] id, STRING[100] file, DATE date)  { 
+    logToFile('druid', '' + currentDateTime() + ' Started WRITE to ' + exportDirectory() + id + date);
+    WRITE exportFile() TO exportDirectory() + id + date;
+    logToFile('druid', '' + currentDateTime() + 'Ended WRITE ');
+    
+    runImportTask(id, file, date);
+}
+
+loadLookups 'Загрузить справочники'  ABSTRACT LIST ( );
+loadLookups () + { 
+    stringToFile('\{\}', 'UTF-8', 'json');
+    LOCAL result = FILE();
+    TRY { EXTERNAL HTTP 'http://' + host() + ':8081/druid/coordinator/v1/lookups/config' PARAMS resultFile() TO result; }
+}
+
+loadLookup (STRING[100] id, TEXT json)  { 
+    IF json != '' THEN {
+        printToLog('' + currentDateTime() + ' Started Load lookup ' + id);    
+        stringToFile('\{ "version": "' + lpad(TEXT([ FORMULA LONG 'SELECT EXTRACT (epoch FROM ($1))'](currentDateTime())), 12, '0') + '", "lookupExtractorFactory": \{ "type": "map", "injective" : true, "map": \{' + json + ' \} \} \}', 'UTF-8', 'json');
+        LOCAL result = FILE();
+//        WRITE resultFile() TO 'file://d:/temp/test';
+        TRY { 
+            EXTERNAL HTTP DELETE 'http://' + host() + ':8081/druid/coordinator/v1/lookups/config/__default/' + id TO result;
+        }
+        TRY {
+            EXTERNAL HTTP 'http://' + host() + ':8081/druid/coordinator/v1/lookups/config/__default/' + id PARAMS resultFile() TO result;
+        } CATCH {
+            fileToString(result());
+            LOCAL error = TEXT();
+            error() <- CONCAT '\n', 'Ошибка при загрузке lookup ' + id + ' в Druid : ', messageCaughtException(), resultString();
+            logToFile('druid', error());
+            throwException(error());
+        }
+        printToLog('' + currentDateTime() + 'Ended Load lookup ' + id);
+    }
+}
+
+EXTEND FORM integrationData
+    PROPERTIES() loadLookups
+;
+
+DESIGN integrationData {
+    druid {
+        MOVE PROPERTY(loadLookups());
+    }
+}
+
+runKillTask(STRING[100] id, DATE dFrom, DATE dTo)  { 
+    stringToFile('\{ "type":"kill", "dataSource" : "' + id + '", "interval" : "' + dFrom + '/' + sum(dTo, 1) + '" \}' 
+                                                       , 'UTF-8', 'json');
+    
+    LOCAL result = FILE();
+    EXTERNAL HTTP 'http://' + host() + ':8090/druid/indexer/v1/task' PARAMS resultFile() TO result;
+}
+
+// ----------------- Запросы ------------------- //
+
+queryResult = DATA LOCAL FILE();
+
+// example : 'SELECT columns FROM dataset GROUP BY group';
+
+CLASS QueryLog 'Query Log';
+TABLE queryLog (QueryLog);
+
+customUser = DATA CustomUser (QueryLog);
+nameCustomUser 'Пользователь' (QueryLog l) = name(customUser(l));
+dateTimeStart 'Время начала' = DATA DATETIME(QueryLog);
+dateTimeEnd 'Время окончания' = DATA DATETIME(QueryLog);
+size 'Размер ответа (МБ)' = DATA NUMERIC[12,3](QueryLog) CHARWIDTH 6;
+
+text 'Текст' = DATA TEXT (QueryLog);
+
+EXTEND FORM integrationData
+    OBJECTS ql = QueryLog LAST
+    PROPERTIES(ql) READONLY nameCustomUser, dateTimeStart, dateTimeEnd, text PANEL, size
+;
+DESIGN integrationData {
+    druid {
+        MOVE BOX(ql) {
+            MOVE PROPERTY(text(ql));
+        }
+    }
+}
+
+query(TEXT q)  { 
+    LOCAL NESTED currentLog = QueryLog();
+    LOCAL NESTED size = NUMERIC[12,3]();
+    
+	NEWSESSION {
+	    NEW l = QueryLog {
+	        currentLog() <- l;
+	        customUser(l) <- currentUser();
+	        dateTimeStart(l) <- currentDateTime();
+	        text(l) <- q;
+	    }
+        APPLY;
+	}
+    
+	stringToFile('\{"query": "' + q + '"'+(IF approximateDistinct() THEN '' ELSE ',"context":\{"useApproximateCountDistinct":"false"\}')+'\}','UTF-8','json');
+	TRY {
+	    EXTERNAL HTTP 'http://' + host() + ':' + overPort() + '/druid/v2/sql' PARAMS resultFile() TO queryResult;
+    } CATCH {
+        fileToString(queryResult());
+        logToFile('druid', CONCAT '\n', 'Ошибка при обращении к Druid', messageCaughtException(), resultString());
+        throwException(CONCAT '\n', 'Ошибка при обращении к Druid', messageCaughtException(), resultString());
+    }
+    
+    size() <- length(queryResult())/1024/1024.0;
+    NEWSESSION {
+        size(currentLog()) <- size();
+        dateTimeEnd(currentLog()) <- currentDateTime();
+        APPLY;
+    }
+}
+// example : IMPORT JSON TO columns = columns FROM result();
+
+// ----------------- Обращение к метаданным ------------------- //
+
+dataSource 'Данные' = DATA LOCAL STRING[100] (INTEGER);
+
+readDataSource()  { 
+    LOCAL result = FILE();
+    EXTERNAL HTTP GET 'http://' + host() + ':' + overPort() + '/druid/v2/datasources' TO result;
+        
+    fileToString(result(), 'UTF-8');
+    
+    resultString() <- replace(resultString(), '[', '');
+    resultString() <- replace(resultString(), ']', '');
+    resultString() <- replace(resultString(), '"', '');
+    
+    dataSource(INTEGER i) <- getWord(resultString(), ',', i) IF iterate(i, 1, INTEGER(wordCount(resultString(), ',')));
+}
+
+dimension 'Измерения' = DATA LOCAL STRING[100] (INTEGER);
+measure 'Метрики' = DATA LOCAL STRING[100] (INTEGER);
+
+readDimensionsAndMeasures (STRING[100] ds)  { 
+    LOCAL result = FILE();
+    EXTERNAL HTTP GET 'http://' + host() + ':' + overPort() + '/druid/v2/datasources/' + ds  TO result;
+    
+    LOCAL dimensions = TEXT();
+    LOCAL measures = TEXT();
+    
+    IMPORT JSON FROM result() TO() dimensions, measures;    
+    
+    dimensions() <- replace(dimensions(), '[', '');
+    dimensions() <- replace(dimensions(), ']', '');
+    dimensions() <- replace(dimensions(), '"', '');
+
+    dimension(INTEGER i) <- getWord(dimensions(), ',', i) IF iterate(i, 1, INTEGER(wordCount(dimensions(), ',')));
+    
+    measures() <- replace(measures(), '[', '');
+    measures() <- replace(measures(), ']', '');
+    measures() <- replace(measures(), '"', '');
+
+    measure(INTEGER i) <- getWord(measures(), ',', i) IF iterate(i, 1, INTEGER(wordCount(measures(), ',')));
+}
+
+selD 'Вкл' = DATA LOCAL BOOLEAN (INTEGER);
+selM 'Вкл' = DATA LOCAL BOOLEAN (INTEGER);
+
+runQuery 'Выполнить' (STRING[100] ds)  { 
+
+    LOCAL dimensions = TEXT();
+    dimensions () <- (GROUP CONCAT dimension(INTEGER i) IF selD(i), ',' ORDER i);
+    LOCAL measures = TEXT();
+    measures () <- (GROUP CONCAT measure(INTEGER i) IF selM(i), ',' ORDER i);
+    LOCAL sumMeasures = TEXT();
+    sumMeasures () <- (GROUP CONCAT ('sum(' + measure(INTEGER i) + ') AS ' + measure(i)) IF selM(i), ',' ORDER i);
+    
+	LOCAL query = TEXT();
+	query() <- 'SELECT ' + dimensions() + ',' + sumMeasures() + ' FROM ' + ds + ' GROUP BY ' + dimensions();
+	
+	stringToFile('\{"query": "' + query() + '"\}','UTF-8','json');
+
+	LOCAL result = FILE();
+	EXTERNAL HTTP GET 'http://' + host() + ':' + overPort() + '/druid/v2/sql' PARAMS resultFile() TO result;
+
+    open(result());
+//	IMPORT JSON TO columns = columns FROM result();
+
+}
+
+FORM druidConnector
+    OBJECTS s 'Данные' = INTEGER
+    PROPERTIES(s) READONLY dataSource
+    FILTERS dataSource(s)
+    
+    OBJECTS d 'Измерения' = INTEGER
+    PROPERTIES(d) selD
+    PROPERTIES(d) READONLY dimension
+    FILTERS dimension(d)
+
+    OBJECTS m 'Метрики' = INTEGER
+    PROPERTIES(m) selM
+    PROPERTIES(m) READONLY measure
+    FILTERS measure(m)
+    
+    EVENTS ON INIT readDataSource(),
+           ON CHANGE s {
+                readDimensionsAndMeasures(dataSource(s));
+           }
+;

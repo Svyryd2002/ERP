@@ -1,0 +1,146 @@
+MODULE TripInvoiceConsignmentBy;
+
+REQUIRE Shipment, Invoice, TripInvoiceBy, InvoiceConsignmentBy;
+
+defaultTruck(Invoice invoice) += WHEN truck(trip(invoice)) THEN truck(trip(invoice));
+driver(Invoice invoice) += WHEN driver(trip(invoice)) THEN driver(trip(invoice));
+waybill(Invoice invoice) += seriesNumber(trip(invoice));
+
+META setTripPropTrip(prop)
+    setTrip###prop##Trip(Invoice invoice)  { 
+        prop(invoice) <- prop(trip(invoice));
+    }
+    WHEN CHANGED(prop(trip(Invoice invoice))) DO EXEC setTrip###prop##Trip(invoice);
+END
+
+issuanceAllowed = DATA Employee(Trip);
+nameIssuanceAllowed 'Отпуск разрешил' (Trip trip) = name[Contact](issuanceAllowed(trip));
+
+setTripIssuanceAllowedTrip(Invoice invoice)  { 
+    issuanceAllowed(invoice) <- issuanceAllowed(trip(invoice));
+}
+
+skipSetIssuanceAllowedTrip = ABSTRACT BOOLEAN (Invoice);
+
+WHEN CHANGED(issuanceAllowed(trip(Invoice invoice))) AND NOT skipSetIssuanceAllowedTrip(invoice) DO EXEC setTripIssuanceAllowedTrip(invoice);
+
+issuanceExecuted = DATA Employee(Trip);
+nameIssuanceExecuted 'Отпуск произвел' (Trip trip) = name[Contact](issuanceExecuted(trip));
+@setTripPropTrip(issuanceExecuted);
+
+dataForwarder = DATA Employee(Trip);
+nameForwarder 'Товар к перевозке принял (экспедитор), должность, фамилия, инициалы' (Trip t)= name[Contact](OVERRIDE dataForwarder(t), driver(t));
+
+overForwarder= OVERRIDE  dataForwarder(Trip t), driver(t);
+
+setTripForwarderTrip(Invoice invoice)  { 
+    dataForwarder(invoice) <- overForwarder(trip(invoice));
+}
+WHEN CHANGED(overForwarder(trip(Invoice invoice))) DO EXEC setTripForwarderTrip(invoice);
+
+loadingExecuter = DATA LegalEntity(Trip);
+nameLoadingExecuter 'Исполнитель погрузки' (Trip trip) = name(loadingExecuter(trip));
+@setTripPropTrip(loadingExecuter);
+
+unloadingExecuter = DATA LegalEntity(Trip);
+nameUnloadingExecuter 'Исполнитель разгрузки' (Trip trip) = name(unloadingExecuter(trip));
+@setTripPropTrip(unloadingExecuter);
+
+wayOfLoading = DATA WayOfLoading(Trip);
+nameWayOfLoading 'Способ погрузки' (Trip trip) = name(wayOfLoading(trip));
+@setTripPropTrip(wayOfLoading);
+
+wayOfUnloading = DATA WayOfLoading(Trip);
+nameWayOfUnloading 'Способ разгрузки' (Trip trip) = name(wayOfUnloading(trip));
+@setTripPropTrip(wayOfUnloading);
+
+codeLoading 'Код ПРР' = DATA BPSTRING[3] (Trip);
+@setTripPropTrip(codeLoading);
+
+currency 'Валюта (ИД)' = DATA Currency(Trip);
+shortNameCurrency 'Валюта' (Trip trip) = shortName(currency(trip));
+documentNameCurrency 'Валюта в накладной сокр.' (Trip trip) = documentName(currency(trip));
+@setTripPropTrip(currency);
+
+//Время прибытия                              
+timeOfArrival 'Время прибытия' = DATA TIME (Trip);
+skipSetArrivalTime = ABSTRACT BOOLEAN (Invoice);
+setTripDateTimeTrip(Invoice invoice)  { 
+    arrivalTime(invoice) <- dateTimeToDateTime(date(invoice), timeOfArrival(trip(invoice)));
+}
+WHEN CHANGED(dateTime(trip(Invoice invoice))) AND NOT skipSetArrivalTime(invoice) DO EXEC setTripDateTimeTrip(invoice);
+
+downtime 'Время простоя (мин.)' = DATA  INTEGER (Trip);
+setTripDowntimeTrip(Invoice invoice)  { 
+    downtime(invoice) <- downtime(trip(invoice));
+}
+WHEN CHANGED(downtime(trip(Invoice invoice))) DO EXEC setTripDowntimeTrip(invoice);
+
+overCopy(Trip t, Trip trip) + { 
+    issuanceAllowed(t) <- issuanceAllowed(trip);         
+    issuanceExecuted(t) <- issuanceExecuted(trip);        
+    dataForwarder(t) <- dataForwarder(trip);        
+    loadingExecuter(t) <- loadingExecuter(trip);        
+    unloadingExecuter(t) <- unloadingExecuter(trip);
+    wayOfLoading(t) <- wayOfLoading(trip);
+    wayOfUnloading(t) <- wayOfUnloading(trip);
+    codeLoading(t) <- codeLoading(trip);
+    currency(t) <- currency(trip);
+    timeOfArrival(t) <- timeOfArrival(trip);
+    downtime(t) <- downtime(trip);
+}
+
+printHorizontalConsignment 'Печать ТТН-1 (гор.)' (Trip trip)  { 
+    FOR in(trip, Invoice invoice) DO {
+        EXEC printHorizontalA(invoice);
+        EXEC printHorizontalB(invoice);
+        EXEC printAttach(invoice);
+    };
+} TOOLBAR;
+
+printVerticalConsignment 'Печать ТТН-1 (верт.)' (Trip trip)  { 
+    FOR in(trip, Invoice invoice) DO {
+        EXEC printVerticalA(invoice);
+        EXEC printVerticalB(invoice);
+        EXEC printAttach(invoice);
+    };
+} TOOLBAR;
+
+EXTEND FORM trip
+    PROPERTIES (t) nameIssuanceAllowed, nameIssuanceExecuted, nameForwarder, nameLoadingExecuter, 
+                   nameWayOfLoading, nameUnloadingExecuter, nameWayOfUnloading, codeLoading, documentNameCurrency,
+                   timeOfArrival, downtime
+    PROPERTIES printHorizontalConsignment(t) DRAW i
+    PROPERTIES printVerticalConsignment(t) DRAW i
+
+;
+
+DESIGN trip {
+
+    pane {
+        NEW consignment AFTER invoices {
+            caption = 'Атрибуты накладных';
+            NEW issuanceContainer {
+                caption = 'Отпуск';
+                MOVE PROPERTY(nameIssuanceAllowed(t));
+                MOVE PROPERTY(nameIssuanceExecuted(t));
+                MOVE PROPERTY(nameForwarder(t));
+            }
+            NEW loadingContainer {
+                caption = 'ППР';
+                MOVE PROPERTY(nameLoadingExecuter(t));
+                MOVE PROPERTY(nameWayOfLoading(t));
+                MOVE PROPERTY(nameUnloadingExecuter(t));
+                MOVE PROPERTY(nameWayOfUnloading(t));
+                MOVE PROPERTY(codeLoading(t));
+                MOVE PROPERTY(timeOfArrival(t));
+                MOVE PROPERTY(downtime(t));
+            }
+            NEW dopContainer {
+                caption = 'Дополнительно';
+                MOVE PROPERTY(documentNameCurrency(t));
+            }
+
+        }
+    }
+}

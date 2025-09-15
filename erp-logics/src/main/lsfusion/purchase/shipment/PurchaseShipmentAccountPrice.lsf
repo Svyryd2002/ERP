@@ -1,0 +1,92 @@
+MODULE PurchaseShipmentAccountPrice;
+
+REQUIRE PurchaseShipmentAccountLedger, SkuLedgerCost, SalePurchaseShipment;
+
+NAMESPACE Purchase;
+
+accountPrice 'Учетная цена (после)' = DATA NUMERIC[16,4] (ShipmentDetail);
+accountLedgerPrice (ShipmentDetail d) += accountPrice(d);
+
+//@defineCalcAveragePrice(ShipmentDetail, customerStock){
+//    calcAccountPrice (ShipmentDetail d) =
+//        NUMERIC[16,4]((balanceB(sku(d), customerStock(d), dateTime(d))*accountPriceB(sku(d), customerStock(d), dateTime(d)) +
+//            quantity(d) * price(d))/(quantity(d) + balanceB(sku(d), customerStock(d), dateTime(d))));
+//
+//    // пока без PREV, так как нужно хитро пересчитывать при изменении той же даты
+//    WHEN (SETCHANGED(sku(ShipmentDetail d)) OR SETCHANGED(customerStock(d)) OR SETCHANGED(dateTime(d)) OR 
+//        SETCHANGED(quantity(d)) OR SETCHANGED(price(d))) AND NOT disableCalcAccountPrice() DO
+//        accountPrice(d) <- calcAccountPrice(d);
+//};
+
+useOnlyBalanceB 'Учитывать только положит.остатки при расчете учетной цены' = DATA BOOLEAN () PREREAD;
+positiveBalance() += useOnlyBalanceB();
+
+EXTEND FORM options 
+    PROPERTIES () useOnlyBalanceB
+;
+
+DESIGN options {
+    stock {
+        MOVE PROPERTY(useOnlyBalanceB());
+    }
+}
+
+calcAccountPriceBalance (Sku sk, Stock st, DATETIME dt) = balanceB(sk, st, dt) IF (NOT useOnlyBalanceB() OR balanceB(sk, st, dt) > 0);
+calcAccountPriceBalance (ShipmentDetail d) = calcAccountPriceBalance(sku(d), customerStock(d), dateTime(d));
+
+calcAccountPrice (ShipmentDetail d) =
+    NUMERIC[16,4](
+        (calcAccountPriceBalance(d) * accountPriceB(sku(d), customerStock(d), dateTime(d)) + quantity(d) * price(d))/
+        (quantity(d) + calcAccountPriceBalance(d)));
+
+// пока без PREV, так как нужно хитро пересчитывать при изменении той же даты
+WHEN (SETCHANGED(sku(ShipmentDetail d)) OR SETCHANGED(customerStock(d)) OR SETCHANGED(dateTime(d)) OR
+    SETCHANGED(quantity(d)) OR SETCHANGED(price(d))) AND NOT disableCalcAccountPrice() DO
+    accountPrice(d) <- calcAccountPrice(d);
+
+EXTEND FORM currentBalanceSkuStock
+    OBJECTS sd = ShipmentDetail
+    PROPERTIES (sd) READONLY dateTime, number, quantity, price, accountPrice, balanceB
+    ORDERS dateTime(sd) DESC
+    FILTERS sku(sd) = s, customerStock(sd) = st
+;
+
+DESIGN currentBalanceSkuStock {
+    ledgerBox {
+        MOVE BOX(sd) {
+            caption = 'Поставки (закупка)';
+        }
+    }
+}
+
+// считаем кол-во за один момент, чтобы исключить проблемы с одним товаром разными строками за одно время
+// в оперативном расчете пока это не учитываем в целях производительности
+adjustAccountQuantity = ABSTRACT NUMERIC[16,5] (ShipmentDetail);
+adjustedAccountQuantity (ShipmentDetail d) = quantity(d) + (OVERRIDE adjustAccountQuantity(d), 0.0);
+
+quantityShipmentDetail (Sku sk, DATETIME dt, Stock st) = GROUP SUM adjustedAccountQuantity(ShipmentDetail d) BY sku(d), dateTime(d), customerStock(d);
+sumShipmentDetail (Sku sk, DATETIME dt, Stock st) = GROUP SUM adjustedAccountQuantity(ShipmentDetail d) * (IF shipmentDetail(d) THEN accountPriceB(sku(d), supplierStock(d), dateTime(d)) ELSE price(d)) BY sku(d), dateTime(d), customerStock(d);
+
+calcIntraAccountPrice (ShipmentDetail d) =
+    NUMERIC[16,4]((calcAccountPriceBalance(d)*accountPriceB(d) +
+        (OVERRIDE sumShipmentDetail(sku(d), dateTime(d), customerStock(d)), 0.0))
+        / ((OVERRIDE quantityShipmentDetail(sku(d), dateTime(d), customerStock(d)), 0.0) + calcAccountPriceBalance(d)));
+
+recalculateCostLedger (DATE dFrom, DATE dTo) + {
+    LOCAL ordered = INTEGER (ShipmentDetail);
+    ordered (ShipmentDetail d) <- PARTITION SUM 1 IF date(d) >= dFrom AND date(d) <= dTo AND calcRecalculateCost(sku(d)) ORDER dateTime(d), d BY sku(d), dFrom, dTo;
+
+    FOR iterate(INTEGER i, 1, (GROUP MAX ordered(ShipmentDetail d))) DO 
+        NEWSESSION NESTED (ordered) {
+            APPLY NESTED LOCAL {
+                LOCAL it = BOOLEAN (ShipmentDetail);
+                it(ShipmentDetail d) <- ordered(d) == i; // чтобы определились классы
+
+                accountPrice(ShipmentDetail d) <- calcIntraAccountPrice(d)
+                    WHERE it(d) AND NOT date(d) < documentsClosedDate(customerStock(d));
+            }
+        }
+}
+
+// При использовании усреднения теряется смысл учётной цены на партию. Необходимо использовать учётную на товар, иначе будут расхождения. 
+skipBatch(SystemLedgerPriceListType t, Stock st, Batch batch) += WHEN t == SystemLedgerPriceListType.accountPriceListType AND st IS Stock AND batch IS Batch THEN TRUE;

@@ -1,0 +1,319 @@
+MODULE SalePurchaseShipment;
+
+REQUIRE SaleShipment, PurchaseShipment, SalePurchaseOperation;
+
+PRIORITY Sale;
+
+//----------------------------------------------------------------------------//
+
+GROUP shipment 'Информация о поставке' : base;
+
+createPurchase 'Создать поставку (закупка)' = ABSTRACT BOOLEAN (Shipment) MATERIALIZED;
+createPurchase 'Создать поставку (закупка)' = DATA BOOLEAN (UserShipment) MATERIALIZED;
+createPurchase(UserShipment shipment) += createPurchase(shipment);
+
+createPurchase 'Создать поставку (закупка)' (ShipmentDetail shipmentDetail) = createPurchase(shipment(shipmentDetail))MATERIALIZED;
+createPurchase 'Создать поставку (закупка)' (UserShipmentDetail userShipmentDetail) = createPurchase(userShipment(userShipmentDetail));
+backgroundPurchase 'Цвет' (Shipment shipment) = RGB(255, 224, 255) IF shipment IS Shipment;
+
+@defineDocumentInterfaceHeaderTimePrefix(Shipment, purchaseShipment, ' поставки (закупка)');
+purchaseShipmentDate(UserShipment i) <- date(i) WHEN CHANGED(date(i));
+purchaseShipmentTime(UserShipment i) <- time(i) WHEN CHANGED(time(i));
+
+@defineDocumentInterfaceOperationPrefix (shipment, purchase, Purchase, ' (закупка)');
+
+// Записываем операцию для закупки по умолчанию из операции
+purchaseOperation (UserShipment shipment) <- purchaseOperation(operation(shipment))
+    WHEN CHANGED(operation(shipment)) OR SETCHANGED(createPurchase(shipment));
+
+EXTEND FORM userShipment
+    PROPERTIES(s) BACKGROUND backgroundPurchase(s) createPurchase
+    PROPERTIES(s) BACKGROUND backgroundPurchase(s) SHOWIF createPurchase(s) namePurchaseOperation,
+                  purchaseShipmentDate, purchaseShipmentTime
+;
+DESIGN userShipment {
+    headerCreateDocuments{
+        NEW headerShipment{
+            caption = 'Поставка';
+            horizontal = TRUE;
+            MOVE PROPERTY(createPurchase(s));
+            MOVE PROPERTY(namePurchaseOperation(s));
+            MOVE PROPERTY(purchaseShipmentDate(s));
+            MOVE PROPERTY(purchaseShipmentTime(s));
+        }
+    }
+}
+
+EXTEND FORM shipments
+    PROPERTIES(s) READONLYIF isReadonly() BACKGROUND backgroundPurchase(s) purchaseShipmentDate,
+                  purchaseShipmentTime
+;
+//--  Связь поставки с поставкой
+
+shipmentDetail = ABSTRACT ShipmentDetail (Purchase.ShipmentDetail) MATERIALIZED INDEXED;
+shipmentDetail = DATA ShipmentDetail (Purchase.UserShipmentDetail) INDEXED;
+shipmentDetail(Purchase.UserShipmentDetail shipmentDetail) += shipmentDetail(shipmentDetail);
+
+CONSTRAINT supplier(Purchase.UserShipmentDetail detail) != supplier(shipmentDetail(detail)) OR
+           supplierStock(detail) != supplierStock(shipmentDetail(detail)) OR
+           customer(detail) != customer(shipmentDetail(detail)) OR
+           customerStock(detail) != customerStock(shipmentDetail(detail))
+//           Purchase.skuShipmentDetail(detail) != skuShipmentDetail(shipmentDetailUserShipmentDetail(detail)) // пока отключаем, чтобы при перемещении в производстве (с изменением sku) работало
+    CHECKED BY shipmentDetail[Purchase.UserShipmentDetail]
+        MESSAGE 'Поставщик, покупатель, склад поставщика и склад покупателя в поставке и поставке на основе поставке должны соответствовать друг другу';
+
+
+descriptionIndexShipmentDetail 'Строка поставки (продажа)' (Purchase.ShipmentDetail detail) = descriptionIndex(shipmentDetail(detail));
+descriptionIndexShipmentDetail 'Строка поставки (продажа)' (Purchase.UserShipmentDetail detail) = descriptionIndex(shipmentDetail(detail));
+
+overCopy[Purchase.UserShipmentDetail,Purchase.UserShipmentDetail](Purchase.UserShipmentDetail d, Purchase.UserShipmentDetail detail) + {       
+    shipmentDetail(d) <- shipmentDetail(detail);             
+} 
+
+quantityShipmentDetail (sale, purchase) = GROUP SUM quantity(Purchase.ShipmentDetail detail) BY shipment(shipmentDetail(detail)), shipment(detail);
+
+saleShipments 'Поставки (продажа)' (Purchase.Shipment purchase) = GROUP
+                                                        CONCAT STRING[255](description(Shipment sale)) IF quantityShipmentDetail(sale, purchase) , ', '
+                                                        ORDER sale IN shipment CHARWIDTH 30 MATERIALIZED;
+
+relationPurchase 'Связь' (Purchase.Shipment purchase) = GROUP SUM quantityShipmentDetail (Shipment sale, purchase) MATERIALIZED INDEXED; // для NONULL фильтров
+
+shipped 'Кол-во (поставлено)' (shipmentDetail) = GROUP SUM quantity(Purchase.ShipmentDetail detail) IF isPosted(detail)
+                                                                   BY shipmentDetail(detail) MATERIALIZED CHARWIDTH 7;
+
+toShip 'Не поставлено' (ShipmentDetail shipmentDetail) = quantity (shipmentDetail) (-) shipped(shipmentDetail) CHARWIDTH 7;
+toShip 'Не поставлено'  = GROUP SUM toShip(ShipmentDetail detail) BY shipment(detail);
+
+CLASS PurchaseShipment 'Поставка на основе поставки': Purchase.Shipment;
+CLASS PurchaseShipmentDetail 'Строка поставки на основе поставки' : Purchase.ShipmentDetail;
+
+@defineDocumentTables(purchaseShipment);
+
+@defineDocumentAggregation(shipment, purchaseShipment, createPurchase);
+shipment(PurchaseShipmentDetail detail) += purchaseShipment(detail);
+
+index(PurchaseShipmentDetail detail) += index(detail);
+
+date(PurchaseShipment shipment) += purchaseShipmentDate(shipment(shipment));
+time(PurchaseShipment shipment) += purchaseShipmentTime(shipment(shipment));
+
+@defineDocumentAggregationStockPrefix(shipment, purchaseShipment, supplier, 'Склад поставщика', , );
+supplierStock(PurchaseShipment shipment) += supplierStock(shipment);
+@defineDocumentAggregationStockPrefix(shipment, purchaseShipment, customer, 'Склад покупателя', , );
+customerStock(PurchaseShipment shipment) += customerStock(shipment);
+
+@defineDocumentAggregationLegalEntityPrefix(shipment, purchaseShipment, supplier, 'Поставщик', , );
+supplier(PurchaseShipment shipment) += supplier(shipment);
+@defineDocumentAggregationLegalEntityPrefix(shipment, purchaseShipment, customer, 'Покупатель', , );
+customer(PurchaseShipment shipment) += customer(shipment);
+
+@defineDocumentAggregationPosted(shipment, purchaseShipment);
+isPosted(PurchaseShipment shipment) += isPosted(shipment);
+
+@defineDocumentAggregationClosed(shipment, purchaseShipment);
+isClosed(PurchaseShipment shipment) += isClosed(shipment);
+
+number(PurchaseShipment shipment) += number(shipment(shipment));
+series(PurchaseShipment shipment) += series(shipment(shipment));
+seriesNumber 'Серия/номер документа' (PurchaseShipment purchaseShipment) = seriesNumber(shipment(purchaseShipment));
+
+noteShipment 'Примечание' (PurchaseShipment purchaseShipment) = note(shipment(purchaseShipment));
+note(PurchaseShipment shipment) += noteShipment(shipment);
+
+currency  (PurchaseShipment purchaseShipment) = currency(shipment(purchaseShipment));
+currency (PurchaseShipment shipment) += currency(shipment);
+
+@defineDocumentDescription(purchaseShipment, PurchaseShipmentDetail, 'Поставка на основе поставки ');
+description (PurchaseShipment shipment) += description(shipment);
+operation(PurchaseShipment shipment) += purchaseOperation(shipment(shipment));
+
+@defineDocumentAggregationDetailSku(shipment, purchaseShipment, sku);
+sku(PurchaseShipmentDetail shipmentDetail) +=  sku(shipmentDetail);
+
+@defineDocumentAggregationDetailBatch(shipment, purchaseShipment);
+batch(PurchaseShipmentDetail shipmentDetail) += batch(shipmentDetail);
+
+quantity(PurchaseShipmentDetail shipmentDetail) += quantity(shipmentDetail(shipmentDetail));
+expiryDate(PurchaseShipmentDetail shipmentDetail) += expiryDate(shipmentDetail(shipmentDetail));
+manufactureDate(PurchaseShipmentDetail shipmentDetail) += manufactureDate(shipmentDetail(shipmentDetail));
+
+price(PurchaseShipmentDetail shipmentDetail) += price(shipmentDetail(shipmentDetail));
+
+sum(PurchaseShipmentDetail shipmentDetail) += sum(shipmentDetail(shipmentDetail));
+
+edit(PurchaseShipment shipment) + {  edit(shipment(shipment)); }
+show(PurchaseShipment shipment) + {  show(shipment(shipment)); }
+close(PurchaseShipment shipment) + {  close(shipment(shipment)); }
+createdUser(PurchaseShipment shipment) += createdUser(shipment(shipment));
+
+showPack(PurchaseShipment shipment) +=  showPack(shipment(shipment));
+barcodePack(PurchaseShipmentDetail shipmentDetail) += barcodePack(shipmentDetail(shipmentDetail));
+amountPack(PurchaseShipmentDetail shipmentDetail) +=  amountPack(shipmentDetail(shipmentDetail));
+packQuantity(PurchaseShipmentDetail shipmentDetail) +=  packQuantity(shipmentDetail(shipmentDetail));
+
+shipmentDetail(PurchaseShipmentDetail shipmentDetail) += shipmentDetail(shipmentDetail);
+
+edit(PurchaseShipmentDetail shipmentDetail) + {  edit(shipmentDetail(shipmentDetail)); }
+show(PurchaseShipmentDetail shipmentDetail) + {  show(shipmentDetail(shipmentDetail)); }
+// Создание поставки на основе поставки //
+
+FORM shipmentShipments 'Поставки'
+    OBJECTS s = LegalEntity PANEL
+    PROPERTIES (s) READONLY name
+    OBJECTS c = LegalEntity PANEL
+    PROPERTIES (c) READONLY name
+
+    OBJECTS ss = Stock PANEL
+    PROPERTIES (ss) READONLY name
+    OBJECTS cs = Stock PANEL
+    PROPERTIES (cs) READONLY name
+
+    OBJECTS o = Shipment
+    PROPERTIES (o) READONLY isPosted, number, series, date, time, nameCurrency,
+                            countShipmentDetail, quantityShipmentDetail, sumShipmentDetail,
+                            note
+    FILTERS supplier(o) == s,
+            customer(o) == c,
+            supplierStock(o) == ss,
+            customerStock(o) == cs,
+            isPosted(o) AND NOT createPurchase(o)
+
+    OBJECTS d = ShipmentDetail
+
+    PROPERTIES (d) READONLY index, idBarcodeSku, nameSku, shortNameUOMSku,
+                            quantity
+    PROPERTIES (d) READONLY SHOWIF showPack(o) idBarcodePack, shortNameUOMPack, amountPack, packQuantity
+    PROPERTIES (d) READONLY price, sum,
+                            nameSupplierStock, toShip BACKGROUND backgroundPurchase(o)
+    FILTERS shipment(d) == o
+;
+
+DESIGN shipmentShipments {
+    BOX {
+        size = (1024, 768);
+        NEW documentContainer BEFORE TOOLBARBOX {
+            fill = 1;
+            NEW headerBox {
+                horizontal = TRUE;
+                NEW headerBox1 {
+                    horizontal = TRUE;
+                    caption = 'Поставщик';
+                    MOVE BOX(s);
+                    MOVE BOX(ss);
+                }
+                NEW headerBox2 {
+                    horizontal = TRUE;
+                    caption = 'Покупатель';
+                    MOVE BOX(c);
+                    MOVE BOX(cs);
+                }
+            }
+            MOVE BOX(o);
+            NEW documentDetail {
+                fill = 1;
+                tabbed = TRUE;
+
+                MOVE BOX(d) {
+                    caption = 'Спецификация';
+                }
+                NEW printTab {
+                    caption = 'Печатные формы';
+                    NEW printContainer {
+                        caption = 'Печать';
+                    }
+                }
+            }
+        }
+    }
+}
+
+setPropertiesPurchaseSale ABSTRACT LIST (Purchase.UserShipmentDetail, ShipmentDetail);
+setPropertiesPurchaseSale ABSTRACT LIST (Purchase.UserShipment);
+setPropertiesPurchaseSale ABSTRACT LIST (Purchase.UserShipment, Shipment);
+
+fillShipment 'Заполнить на основе поставки'(Purchase.UserShipment userShipment)   {       // подставляем все количество ???
+    DIALOG shipmentShipments OBJECTS s = supplier(userShipment), c = customer(userShipment),
+                                   ss = supplierStock(userShipment), cs = customerStock(userShipment), o INPUT DO {
+        setPropertiesPurchaseSale(userShipment, o);
+        FOR shipment(ShipmentDetail shipmentDetail) == o NEW d = Purchase.UserShipmentDetail DO {
+            userShipment(d) <- userShipment;
+            shipmentDetail(d) <- shipmentDetail;
+            setPropertiesPurchaseSale(d, shipmentDetail);
+        }
+        setPropertiesPurchaseSale(userShipment);
+    }
+} IN shipment;
+
+setPropertiesPurchaseSale(Purchase.UserShipmentDetail d, ShipmentDetail shipmentDetail) + {
+    price(d) <- price(shipmentDetail);
+    sku(d) <- sku(shipmentDetail);
+    batch(d) <- batch(shipmentDetail);
+    quantity (d) <- quantity(shipmentDetail);
+    barcodePack(d) <- barcodePack(shipmentDetail);
+    amountPack(d) <- amountPack(shipmentDetail);
+    packQuantity(d) <- packQuantity(shipmentDetail);
+}
+
+EXTEND FORM Purchase.userShipment
+    PROPERTIES(s) fillShipment, saleShipments READONLY
+    PROPERTIES(d) descriptionIndexShipmentDetail BEFORE deletesd
+;
+DESIGN Purchase.userShipment { headerCreateDetail{ MOVE GROUP(shipment,s) { lines = 1; } } }
+
+EXTEND FORM Purchase.shipments
+    PROPERTIES(d) READONLY descriptionIndexShipmentDetail SHOWIF relationPurchase(s)
+;
+
+//-- Действие
+overCreate  ABSTRACT LIST (Shipment, Purchase.UserShipment);
+overCreate  ABSTRACT LIST (ShipmentDetail, Purchase.UserShipmentDetail);
+
+moveUserShipment 'Поставка (закупка)'(Shipment shipment)   { 
+	NEWSESSION{
+	
+	    NEW s = Purchase.UserShipment {
+	        supplier(s) <- supplier(shipment);
+	        customer(s) <- customer(shipment);
+	        supplierStock(s) <- supplierStock(shipment);
+	        customerStock(s) <- customerStock(shipment);
+	        number(s) <- number(shipment);
+	        series(s) <- series(shipment);
+	        note(s) <- note(shipment);
+	        currency(s) <- currency(shipment);
+	
+	        showPack(s) <- showPack(shipment);
+	        operation(s) <- purchaseOperation(operation(shipment));
+
+            overCreate(shipment, s);
+	
+	        FOR shipment(ShipmentDetail detail)==shipment NEW d = Purchase.UserShipmentDetail DO {
+	
+	            userShipment(d) <- s;
+	            shipmentDetail(d) <- detail;
+	
+	            sku(d) <- sku(detail);
+	            quantity (d) <- quantity(detail);
+	            price (d) <- price(detail);
+	
+	            barcodePack (d) <- barcodePack(detail);
+	            amountPack (d) <- amountPack(detail);
+	            packQuantity (d) <- packQuantity(detail);
+	
+	            batch(d) <- batch(detail);
+                overCreate(detail, d);
+	        }
+	
+	    SHOW Purchase.userShipment OBJECTS s = s DOCKED NOCANCEL;
+	    }
+	}
+} TOOLBAR;
+
+EXTEND FORM shipments
+    PROPERTIES(s) moveUserShipment
+;
+DESIGN shipments {
+    createdContainer{
+        MOVE PROPERTY(moveUserShipment(s)) { alignment = STRETCH; };
+    }
+}
+

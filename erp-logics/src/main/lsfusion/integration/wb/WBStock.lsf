@@ -1,0 +1,564 @@
+MODULE WBStock;
+
+REQUIRE WBItem;
+
+NAMESPACE WB;
+
+
+CLASS ABSTRACT Stock 'Склад';
+id 'Код' = ABSTRACT INTEGER (Stock);
+name 'Наименование' = ABSTRACT STRING (Stock);
+address 'Адрес' = ABSTRACT STRING (Stock);
+city 'Город' = ABSTRACT STRING (Stock);
+federalDistrict 'Федеральный округ' = ABSTRACT STRING (Stock);
+latitude 'Широта' = ABSTRACT NUMERIC (Stock);
+longitude 'Долгота' = ABSTRACT NUMERIC (Stock);
+
+CLASS Warehouse 'Склад продавца': Stock;
+
+id 'Код' = DATA INTEGER (Warehouse);
+warehouse (id) = GROUP AGGR Warehouse w BY id(w);
+name 'Наименование' = DATA STRING (Warehouse) INDEXED MATCH CHARWIDTH 20;
+address 'Адрес' = DATA STRING (Warehouse);
+address (Warehouse w) += address(w) IF w IS Warehouse;
+city 'Город' = DATA STRING (Warehouse);
+errorText 'Текст ошибки' = DATA STRING (Warehouse);
+error 'Ошибка при запросе' = DATA BOOLEAN (Warehouse);
+isDeletedWB 'Удален на WB' = DATA BOOLEAN (Warehouse);
+
+CLASS DistributionCenter 'Склад WB': Stock;
+
+id 'Код' = DATA INTEGER (DistributionCenter);
+distributionCenter (id) = GROUP AGGR DistributionCenter o BY id(o);
+name 'Наименование' = DATA STRING (DistributionCenter) INDEXED MATCH CHARWIDTH 20;
+address 'Адрес' = DATA STRING (DistributionCenter);
+city 'Город' = DATA STRING (DistributionCenter);
+federalDistrict 'Федеральный округ' = DATA STRING (DistributionCenter);
+latitude 'Широта' = DATA NUMERIC (DistributionCenter);
+longitude 'Долгота' = DATA NUMERIC (DistributionCenter);
+selected 'Используется(выбран продавцом)' = DATA BOOLEAN (DistributionCenter);
+isWB 'Склад WB' = DATA BOOLEAN (DistributionCenter);
+
+distributionCenter = DATA DistributionCenter (Warehouse) NONULL;
+
+warehouse (DistributionCenter distributionCenter) = GROUP MAX Warehouse w IF distributionCenter(w)==distributionCenter;
+nameWarehouse 'Собственный склад' (DistributionCenter distributionCenter) = name(warehouse(distributionCenter));
+
+WHEN LOCAL SETCHANGED(distributionCenter(Warehouse w)) AND isWB(distributionCenter(w)) AND
+    [GROUP SUM 1 BY distributionCenter(Warehouse w2)](distributionCenter(w))>1 DO {
+        MESSAGE 'Склад WB может быть привязан только к одному собственному складу. К выбранному складу WB привязан собвстенный склад: '+ nameWarehouse(distributionCenter(w)) NOWAIT;
+        distributionCenter(w) <- PREV(distributionCenter(w));
+}
+
+EXTEND CLASS DistributionCenter {
+    notSet 'Не задан'
+}
+
+onStarted() + {
+    NEWSESSION {
+        FOR DistributionCenter ds == DistributionCenter.notSet AND NOT name(ds) DO{
+            name(ds) <- 'Не задан';
+        }
+        APPLY;
+    }
+}
+
+WHEN SET(Warehouse w IS Warehouse) AND NOT distributionCenter(w) DO {
+    distributionCenter(w) <- DistributionCenter.notSet;
+}
+
+CLASS CargoType 'Тип товара склада' {
+    MGT 'малогабаритный', //1
+    SGT 'сверхгабаритный', //2
+    KGT 'крупногабаритный' //3
+}
+
+cargoType = ABSTRACT CargoType (Stock);
+cargoType = DATA CargoType (DistributionCenter);
+cargoType(DistributionCenter dc) += cargoType(dc) IF dc IS DistributionCenter;
+
+nameCargoType 'Тип товара склада' (Stock st) = staticCaption(cargoType(st));
+nameCargoType 'Тип товара склада' (DistributionCenter dc) = staticCaption(cargoType(dc));
+
+CLASS DeliveryType 'Тип доставки' {
+    FBS 'доставка на склад WB', //1
+    DBS 'доставка силами продавца', //2
+    DBW 'доставка курьером WB', //3
+    CaC 'самовывоз', //5
+    EDBS 'экспресс-доставка силами продавца' //6
+}
+
+deliveryType = ABSTRACT DeliveryType (Stock);
+deliveryType = DATA DeliveryType (DistributionCenter);
+deliveryType (DistributionCenter dc) += deliveryType(dc) IF dc IS DistributionCenter;
+
+nameDeliveryType 'Тип доставки' (Stock st) = staticCaption(deliveryType(st));
+nameDeliveryType 'Тип доставки' (DistributionCenter dc) = staticCaption(deliveryType(dc));
+
+FORM distributionCenters 'Склады WB'
+    OBJECTS dc = DistributionCenter 
+    PROPERTIES(dc) READONLY selected
+    PROPERTIES(dc) READONLY id, name, address, city, federalDistrict, latitude, longitude, nameCargoType, nameDeliveryType
+    ORDERS id(dc)
+    FILTERS NOT selected(dc),
+        isWB(dc)
+
+    LIST DistributionCenter OBJECT dc
+;
+
+changeIdStockWB (Warehouse w) {
+    DIALOG distributionCenters OBJECTS dc INPUT DO {
+        distributionCenter(w) <- dc;
+    }
+}
+
+FORM warehouse 'Собственный склад на WB'
+    OBJECTS w = Warehouse PANEL
+    PROPERTIES(w) id READONLY, name, address
+    PROPERTIES id 'Код склада WB' = id(distributionCenter(w)) ON CHANGE changeIdStockWB(w), 
+        name 'Наименование склада WB' = name(distributionCenter(w)) ON CHANGE changeIdStockWB(w)
+    PROPERTIES(w) READONLY error BACKGROUND RGB(255, 51, 51) IF error(w), errorText SHOWIF error(w)
+    ORDERS name(w)
+    
+    EDIT Warehouse OBJECT w
+;
+
+DESIGN warehouse {
+    BOX {
+        NEW warehouseHeader {
+            fill = 1;
+            MOVE BOX(w);
+            NEW errorContainer{
+                align = STRETCH;
+                caption = 'Текст ошибки';
+                MOVE PROPERTY(errorText(w)) {
+                    caption = '';
+                    align = STRETCH;
+                    height = 50;
+                    fontSize = 14;
+                }
+            }
+        }
+    }
+    MOVE TOOLBARBOX;
+}
+
+toUpdateWB = DATA BOOLEAN (Warehouse);
+
+WHEN (CHANGED(name(Warehouse w)) OR CHANGED(address(w)) OR CHANGED(distributionCenter(w))) AND PREV(id(w)) DO {
+    toUpdateWB(w) <- TRUE;
+}
+
+status 'Статус' (Warehouse w) = CASE
+    WHEN w IS Warehouse AND error(w) THEN 'Ошибка создания/обновления'
+    WHEN w IS Warehouse AND toUpdateWB(w) AND id(w) THEN 'Изменён'
+    WHEN w IS Warehouse AND isDeletedWB(w) THEN 'Удален на WB'
+    WHEN w IS Warehouse AND id(w) THEN 'Создан/Обновлен'
+    WHEN w IS Warehouse AND NOT id(w) AND NOT isDeletedWB(w) THEN 'Новый'
+;
+
+cargoType = DATA LOCAL INTEGER (INTEGER);
+address = DATA LOCAL STRING(INTEGER);
+federalDistrict = DATA LOCAL STRING(INTEGER);
+city = DATA LOCAL STRING(INTEGER);
+latitude = DATA LOCAL NUMERIC(INTEGER);
+deliveryType = DATA LOCAL INTEGER (INTEGER);
+selected = DATA LOCAL STRING(INTEGER);
+longitude = DATA LOCAL NUMERIC(INTEGER);
+
+FORM importStockWB
+    OBJECTS value = INTEGER
+    PROPERTIES(value) cargoType, address, federalDistrict, city, latitude, name, deliveryType, id, selected, longitude
+    FILTERS imported(value)
+;
+
+code = DATA LOCAL STRING();
+message = DATA LOCAL STRING();
+
+FORM importError
+    PROPERTIES() code, message
+;
+
+// https://marketplace-api.wildberries.ru/api/v3/offices
+getStockWB 'Получить список складов WB' () {
+    NEWSESSION {
+        setHttpHeadersIS();
+        LOCAL messageStock = STRING ();
+        LOCAL response = FILE();
+        LOCAL error = STRING ();
+        LOCAL statusText = STRING ();
+        LOCAL status = STRING ();
+
+        logToFile('WB', 'GET: ' + url(CategoryRequest.marketplace) + '/api/v3/offices');
+        TRY {
+            EXTERNAL HTTP GET url(CategoryRequest.marketplace) + '/api/v3/offices' HEADERS httpHeaders TO response;
+            fileToString(response());
+            logToFile('WB', resultString());
+            IMPORT importStockWB JSON FROM response();
+
+            FOR INTEGER i = [GROUP MAX INTEGER i1 BY id(i1)](STRING id) AND NOT distributionCenter (INTEGER(id)) INLINE DO NEW dc = DistributionCenter {
+                id(dc) <- INTEGER(id);
+            }
+            FOR INTEGER i = [GROUP MAX INTEGER i1 BY id(i1)](STRING id) AND DistributionCenter dc == distributionCenter(INTEGER(id)) INLINE DO {
+                isWB(dc) <- TRUE;
+                name(dc) <- name(i);
+                address(dc) <- address(i);
+                city(dc) <- city(i);
+                federalDistrict(dc) <- federalDistrict(i);
+                latitude(dc) <- latitude(i);
+                longitude(dc) <- longitude(i);
+                selected(dc) <- selected(i) == 'true';
+                
+                CASE
+                    WHEN cargoType(i) == 1 THEN {
+                        cargoType(dc) <- CargoType.MGT;
+                    }
+                    WHEN cargoType(i) == 2 THEN {
+                        cargoType(dc) <- CargoType.SGT;
+                    }
+                    WHEN cargoType(i) == 3 THEN {
+                        cargoType(dc) <- CargoType.KGT;
+                    }
+                
+                CASE    
+                    WHEN deliveryType(i) == 1 THEN {
+                        deliveryType(dc) <- DeliveryType.FBS;
+                    }
+                    WHEN deliveryType(i) == 2 THEN {
+                        deliveryType(dc) <- DeliveryType.DBS;
+                    }
+                    WHEN deliveryType(i) == 3 THEN {
+                        deliveryType(dc) <- DeliveryType.DBW;
+                    }
+                    WHEN deliveryType(i) == 5 THEN {
+                        deliveryType(dc) <- DeliveryType.CaC;
+                    }
+                    WHEN deliveryType(i) == 6 THEN {
+                        deliveryType(dc) <- DeliveryType.EDBS;
+                    }
+            }
+            messageStock() <- messageStatusHTTP(STRING(statusHttp()));
+        } CATCH {
+            logToFile('WB', messageCaughtException());
+            IF statusHttp() == 403 THEN {
+                IMPORT importError JSON FROM response();
+                extraDescriptionStatusHTTP() <- 'Склад продавца не создан: ' + message();
+            }
+            messageStock() <- CONCAT '\n', messageStatusHTTP(STRING(statusHttp())), messageCaughtException();
+        } FINALLY {
+            afterSendRequestIS();
+            MESSAGE messageStock() NOWAIT;
+            APPLY;
+        }
+    }
+}
+
+CONSTRAINT DROPPED(DistributionCenter dc IS DistributionCenter) AND dc == PREV(distributionCenter(Warehouse w))
+    MESSAGE 'Нельзя удалить склад WB, если он связан с собственным складом.'
+;
+
+deleteStockWB 'Удалить склад WB' (DistributionCenter dc) {
+    NEWSESSION {
+        ASK 'Вы действительно хотите удалить выбранный склад WB?' DO {
+            DELETE dc WHERE isWB(dc);
+            APPLY;
+        }
+    }
+}
+
+officeId = DATA LOCAL NUMERIC();
+name = DATA LOCAL STRING();
+
+//https://marketplace-api.wildberries.ru/api/v3/warehouses
+postStock 'Создать склад продавца (собственный)' (Warehouse w) {
+    NEWSESSION {
+        IF NOT id(w) THEN {
+            setHttpHeadersIS();
+            LOCAL response = FILE();
+            LOCAL messageStock = STRING ();
+            LOCAL statusText = STRING ();
+            LOCAL status = STRING ();
+            LOCAL isCreatedWB = BOOLEAN (Stock);
+            errorText(w) <- NULL WHERE error(w);
+            error(w) <- NULL WHERE error(w);
+    
+            logToFile('WB', 'POST: ' + url(CategoryRequest.marketplace) + '/api/v3/warehouses');
+            EXPORT JSON FROM name = name(w), officeId = id(distributionCenter(w)) WHERE isCreatedWB(w);
+            
+            fileToString(exportFile(), 'UTF-8');
+            stringToFile(resultString(),'UTF-8', 'json');
+            
+            TRY {
+                EXTERNAL HTTP POST url(CategoryRequest.marketplace) + '/api/v3/warehouses' HEADERS httpHeaders PARAMS resultFile() TO response;
+                fileToString(response());
+                logToFile('WB', resultString());
+                IMPORT importError JSON FROM response();
+                LOCAL id = INTEGER();
+                IMPORT JSON FROM response() TO() id = id;
+                IF statusHttp() >= 200 AND statusHttp() < 300 THEN {
+                    id(w) <- id();
+                    selected(DistributionCenter dc) <- TRUE WHERE dc == distributionCenter(w);
+                    isDeletedWB(w) <- NULL;
+                    toUpdateWB(w) <- NULL;
+                } 
+                messageStock() <- messageStatusHTTP(STRING(statusHttp()));
+            } CATCH {
+                logToFile('WB', messageCaughtException());
+                IF statusHttp() == 400 OR statusHttp() == 403 OR statusHttp() == 404 OR statusHttp() == 409 THEN {
+                    IMPORT importError JSON FROM response();
+                    extraDescriptionStatusHTTP() <- 'Склад продавца не создан: ' + message();
+                    error(w) <- TRUE;
+                    errorText(w) <- OVERRIDE message(), statusText();
+                }
+                messageStock() <- CONCAT '\n', messageStatusHTTP(STRING(statusHttp())), messageCaughtException();
+            } FINALLY {
+                afterSendRequestIS();
+                MESSAGE '<h3>Создание склада продавца</h3>' NOWAIT;
+                MESSAGE messageStock() NOWAIT;
+                APPLY;
+            }
+        } ELSE {
+            MESSAGE 'Склад уже создан на WB, воспользуйтесь функцией обновления склада.' NOWAIT;
+        }        
+    }
+}
+
+//https://marketplace-api.wildberries.ru/api/v3/warehouses/{warehouseId}
+updateStock 'Обновить склад продавца (собственный)' (Warehouse w) {
+    NEWSESSION {
+        CASE WHEN id(w) AND toUpdateWB(w) THEN {
+            setHttpHeadersIS();
+            LOCAL response = FILE();
+            LOCAL messageStock = STRING ();
+            LOCAL statusText = STRING ();
+            LOCAL status = STRING ();
+            LOCAL isUpdatedWB = BOOLEAN (Stock);
+            errorText(w) <- NULL WHERE error(w);
+            error(w) <- NULL WHERE error(w);
+
+            logToFile('WB', 'PUT: ' + url(CategoryRequest.marketplace) + '/api/v3/warehouses');
+            EXPORT JSON FROM name = name(w), officeId = id(distributionCenter(w)) WHERE isUpdatedWB(w);
+
+            fileToString(exportFile(), 'UTF-8');
+            stringToFile(resultString(), 'UTF-8', 'json');
+
+            TRY {
+                EXTERNAL HTTP PUT url(CategoryRequest.marketplace) + '/api/v3/warehouses/' + id(w) HEADERS httpHeaders PARAMS resultFile() TO response;
+                fileToString(response());
+                logToFile('WB', resultString());
+                IMPORT importError JSON FROM response();
+                IF statusHttp() >= 200 AND statusHttp() < 300 THEN {
+                    toUpdateWB(w) <- NULL;
+                }
+                messageStock() <- messageStatusHTTP(STRING(statusHttp()));
+            } CATCH {
+                logToFile('WB', messageCaughtException());
+                IF statusHttp() == 400 OR statusHttp() == 403 OR statusHttp() == 404 OR statusHttp() == 409 THEN {
+                    IMPORT importError JSON FROM response();
+                    extraDescriptionStatusHTTP() <- 'Склад продавца не обновлен: ' + message();
+                    error(w) <- TRUE;
+                    errorText(w) <- OVERRIDE message(), statusText();
+                }
+                messageStock() <- CONCAT '\n', messageStatusHTTP(STRING(statusHttp())), messageCaughtException();
+            } FINALLY {
+                afterSendRequestIS();
+                MESSAGE '<h3>Обновление склада продавца</h3>' NOWAIT;
+                MESSAGE messageStock() NOWAIT;
+                APPLY;
+            }
+        } 
+        WHEN id(w) AND NOT toUpdateWB(w) THEN {
+            MESSAGE 'Склад уже обновлен. Нечего обновлять.' NOWAIT;   
+        } ELSE {
+            MESSAGE 'Склад не создан на WB.' NOWAIT;
+        }    
+    }
+}
+
+//https://marketplace-api.wildberries.ru/api/v3/warehouses/{warehouseId}
+deleteStock 'Удалить склад продавца (собственный)' (Warehouse w) {
+    NEWSESSION {
+        IF id(w) THEN {
+            setHttpHeadersIS();
+            LOCAL response = FILE();
+            LOCAL messageStock = STRING ();
+            LOCAL statusText = STRING ();
+            LOCAL status = STRING ();
+            LOCAL isDeletedWB = BOOLEAN (Stock);
+            isDeletedWB(w) <- TRUE WHERE NOT WB.isDeletedWB[Warehouse](w);
+            errorText(w) <- NULL WHERE error(w);
+            error(w) <- NULL WHERE error(w);
+    
+            logToFile('WB', 'DELETE: ' + url(CategoryRequest.marketplace) + '/api/v3/warehouses/');
+    
+            TRY {
+                EXTERNAL HTTP DELETE url(CategoryRequest.marketplace) + '/api/v3/warehouses/' +id(w) HEADERS httpHeaders  TO response;
+                fileToString(response());
+                logToFile('WB', resultString());
+                IMPORT importError JSON FROM response();
+                IF statusHttp() >= 200 AND statusHttp() < 300 THEN {
+                    WB.isDeletedWB[Warehouse](w) <- TRUE WHERE isDeletedWB(w);
+                    toUpdateWB(w) <- NULL;
+                    id(w) <- NULL;
+                    selected(DistributionCenter dc) <- NULL WHERE dc == distributionCenter(w);
+                    distributionCenter(w) <- DistributionCenter.notSet;
+                }
+                messageStock() <- messageStatusHTTP(STRING(statusHttp()));
+            } CATCH {
+                logToFile('WB', messageCaughtException());
+                IF statusHttp() == 400 OR statusHttp() == 403 OR statusHttp() == 404 THEN {
+                    IMPORT importError JSON FROM response();
+                    extraDescriptionStatusHTTP() <- 'Склад продавца не удален: ' + message();
+                    error(w) <- TRUE;
+                    errorText(w) <- OVERRIDE message(), statusText();
+                }
+                messageStock() <- CONCAT '\n', messageStatusHTTP(STRING(statusHttp())), messageCaughtException();
+            } FINALLY {
+                afterSendRequestIS();
+                MESSAGE '<h3>Удаление склада продавца</h3>' NOWAIT;
+                MESSAGE messageStock() NOWAIT;
+                APPLY;
+            }
+        } ELSE {
+            MESSAGE 'Склад не создан на WB.' NOWAIT;
+        }            
+    }
+}
+
+officeId = DATA LOCAL INTEGER (INTEGER);
+
+FORM importStocks
+    OBJECTS value = INTEGER
+    PROPERTIES(value) cargoType, officeId, name, deliveryType, id
+    FILTERS imported(value)
+;
+
+//https://marketplace-api.wildberries.ru/api/v3/warehouses
+getStocks 'Получить список складов продавца' () {
+    NEWSESSION {
+        setHttpHeadersIS();
+        LOCAL messageStock = STRING ();
+        LOCAL response = FILE();
+        LOCAL error = STRING ();
+        LOCAL statusText = STRING ();
+        LOCAL status = STRING ();
+
+        logToFile('WB', 'GET: ' + url(CategoryRequest.marketplace) + '/api/v3/warehouses');
+        TRY {
+            EXTERNAL HTTP GET url(CategoryRequest.marketplace) + '/api/v3/warehouses' HEADERS httpHeaders TO response;
+            fileToString(response());
+            logToFile('WB', resultString());
+            IMPORT importStocks JSON FROM response();
+
+            IF (GROUP SUM 1 IF officeId(INTEGER i) AND NOT distributionCenter(officeId(i))) THEN {
+                messageStock() <- '<h3>Собственным складам назначен склад WB, которого нет в списке. Обновите список складов WB.</h3>';
+                RETURN;
+            } 
+            
+            FOR INTEGER i = [GROUP MAX INTEGER i1 BY id(i1)](STRING id) AND NOT warehouse(INTEGER(id)) INLINE DO NEW w = Warehouse {
+                id(w) <- INTEGER(id);
+            }
+            FOR INTEGER i = [GROUP MAX INTEGER i1 BY id(i1)](STRING id) AND Warehouse w == warehouse(INTEGER(id)) 
+                AND DistributionCenter dc == distributionCenter(officeId(i)) INLINE DO {
+                name(w) <- name(i);
+                distributionCenter(w) <- dc;
+                CASE
+                    WHEN cargoType(i) == 1 THEN {
+                        cargoType(dc) <- CargoType.MGT;
+                    }
+                    WHEN cargoType(i) == 2 THEN {
+                        cargoType(dc) <- CargoType.SGT;
+                    }
+                    WHEN cargoType(i) == 3 THEN {
+                        cargoType(dc) <- CargoType.KGT;
+                    }
+                    WHEN deliveryType(i) == 1 THEN {
+                        deliveryType(dc) <- DeliveryType.FBS;
+                    }
+                    WHEN deliveryType(i) == 2 THEN {
+                        deliveryType(dc) <- DeliveryType.DBS;
+                    }
+                    WHEN deliveryType(i) == 3 THEN {
+                        deliveryType(dc) <- DeliveryType.DBW;
+                    }
+                    WHEN deliveryType(i) == 5 THEN {
+                        deliveryType(dc) <- DeliveryType.CaC;
+                    }
+                    WHEN deliveryType(i) == 6 THEN {
+                        deliveryType(dc) <- DeliveryType.EDBS;
+                    }
+            }
+            messageStock() <- messageStatusHTTP(STRING(statusHttp()));
+        } CATCH {
+            logToFile('WB', messageCaughtException());
+            IF statusHttp() == 403 THEN {
+                IMPORT importError JSON FROM response();
+                extraDescriptionStatusHTTP() <- 'Список складов продавца не получен: ' + message();
+            }
+            messageStock() <- CONCAT '\n', messageStatusHTTP(STRING(statusHttp())), messageCaughtException();
+        } FINALLY {
+            afterSendRequestIS();
+            MESSAGE '<h3>Получение списка складов продавца</h3>' NOWAIT;
+            MESSAGE messageStock() NOWAIT;
+            APPLY;
+        }
+    }
+}
+
+EXTEND FORM masterData
+    PROPERTIES() getStockWB
+    OBJECTS dc = DistributionCenter
+    PROPERTIES(dc) READONLY isWB, selected
+    PROPERTIES(dc) READONLY id, name, address, city, federalDistrict, latitude, longitude, nameCargoType, 
+        nameDeliveryType, nameWarehouse
+    PROPERTIES(dc) deleteStockWB DRAW dc TOOLBAR
+    ORDERS id(dc)
+    FILTERS isWB(dc)
+
+    PROPERTIES() getStocks
+    OBJECTS w = Warehouse
+    PROPERTIES(w) READONLY status, error BACKGROUND RGB(255, 51, 51) IF error(w), errorText SHOWIF error(w) PANEL
+    PROPERTIES(w) READONLY id, name, address
+    PROPERTIES READONLY id 'Код склада WB' = id(distributionCenter(w)), name 'Наименование склада WB' = name(distributionCenter(w)),
+        nameCargoType 'Тип товара склада' = nameCargoType(distributionCenter(w)), nameDeliveryType 'Тип доставки' = nameDeliveryType(distributionCenter(w))
+    PROPERTIES(w) GRID postStock, updateStock, deleteStock
+    PROPERTIES(w) NEWSESSION newWarehouse 'Добавить склад в ERP' = NEW, editWarehouse 'Редактировать склад в ERP'= EDIT,
+        deleteWarehouse 'Удалить склад из ERP' = DELETE
+    ORDERS name(w)
+;
+
+DESIGN masterData {
+    tabContainer {
+        NEW containerStock AFTER containerItem {
+            caption = 'Склады';
+            tabbed = TRUE;
+            fill = 1;
+            NEW containerStockWB {
+                caption = 'Cклады WB';
+                NEW actionContainerStockWB {
+                    horizontal = TRUE;
+                    MOVE PROPERTY(getStockWB());
+                }
+                MOVE BOX(dc);
+            }
+            NEW containerWarehouse {
+                caption = 'Собственные склады на WB';
+                NEW actionContainerStock {
+                    horizontal = TRUE;
+                    MOVE PROPERTY(getStocks());
+                }
+                MOVE BOX(w);
+                NEW errorContainerWarehouse{
+                    align = STRETCH;
+                    caption = 'Текст ошибки';
+                    MOVE PROPERTY(errorText(w)) {
+                        caption = '';
+                        align = STRETCH;
+                        height = 50;
+                        fontSize = 14;
+                    }
+                }
+            }
+        }
+    }
+}

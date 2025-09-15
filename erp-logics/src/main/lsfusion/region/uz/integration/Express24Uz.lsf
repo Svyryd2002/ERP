@@ -1,0 +1,482 @@
+MODULE Express24Uz;
+
+REQUIRE ItemInternet, ItemUz, SaleInternetOrder, Pricing;
+
+NAMESPACE Express24;
+
+
+//----------------------------------Авторизация----------------------------------//
+loginExpress24 'Login Express24' = DATA STRING ();
+passwordExpress24 'Password Express24' = DATA STRING ();
+accessTokenExpress24 = DATA LOCAL STRING ();
+
+expressGroupType = DATA CustomGroupType ();
+nameExpressGroupType 'Классификатор Express24'= name(expressGroupType());
+onlineExpress24 (Item i) = customGroup[Stock.CustomGroupType,Item.Item](expressGroupType(), i);
+
+EXTEND FORM integrationData
+    PROPERTIES () loginExpress24, passwordExpress24, nameExpressGroupType
+;
+
+DESIGN integrationData{
+    delivery{
+        NEW express24{
+            caption = 'Express24';
+            MOVE PROPERTY (loginExpress24());
+            MOVE PROPERTY (passwordExpress24());
+            MOVE PROPERTY (nameExpressGroupType());
+        }
+    }
+}
+
+auth(){
+    LOCAL response = FILE();
+    EXPORT JSON FROM login = loginExpress24(), password = passwordExpress24();
+    EXTERNAL HTTP POST 'https://express24.uz/api/external/auth' PARAMS exportFile() TO response;
+    IMPORT JSON FROM response() TO () accessTokenExpress24 = data;
+}
+
+idExpress24 'ID Express24' = DATA STRING (DepartmentStore);
+express24Store = GROUP MAX DepartmentStore d BY idExpress24(d);
+
+
+EXTEND FORM internetCatalogs
+    OBJECTS d = DepartmentStore
+    PROPERTIES (d) READONLY id, name
+    PROPERTIES idExpress24(d), in(d) FIRST 
+;
+
+DESIGN internetCatalogs{
+    tabContainer{
+        NEW express24{
+            caption = 'Express24';
+            MOVE BOX (d);
+        }
+    }
+}
+
+//-----------------------------------Товары-----------------------------------//
+sort = DATA LOCAL INTEGER (Item);
+ 
+GROUP data;
+stopList 'Стоп' = DATA BOOLEAN (Item, DepartmentStore);
+useCustomStock = ABSTRACT BOOLEAN ();
+stock 'Остаток' = ABSTRACT CASE NUMERIC[16,5] (Item, DepartmentStore);
+stock(Item i, DepartmentStore d) += WHEN i IS Item AND d IS DepartmentStore AND NOT useCustomStock() THEN currentBalance(i, d);
+
+useCustomCurrentPrice = ABSTRACT BOOLEAN ();
+currentPrice = ABSTRACT NUMERIC[16,4] (Item, DepartmentStore);
+customCurrentPrice = ABSTRACT NUMERIC[16,4] (Item, DepartmentStore);
+currentPrice(Item i, DepartmentStore d) += IF useCustomCurrentPrice() THEN customCurrentPrice(i, d) ELSE retailPricingPriceA(i, d);
+
+FORM updateProducts
+    OBJECTS s = STRING EXTID 'branches' IN data
+    PROPERTIES VALUE (s) EXTID 'value'
+
+    OBJECTS d = DepartmentStore EXTID 'data', products = Item IN data
+    PROPERTIES  = IF stock(products, d) > 0  AND NOT stopList(products, d) AND currentPrice(products, d) THEN 1 ELSE 0 EXTID 'isAvailable', 
+        = OVERRIDE stock(products, d), 0 EXTID 'quantity',
+        = OVERRIDE currentPrice(products, d), 1 EXTID 'price', = id(products) EXTID 'externalId', 
+        = OVERRIDE ikpu(products), '' EXTID 'spicId'
+    FILTERS onlineExpress24(products)
+;
+
+message = DATA LOCAL STRING(INTEGER);
+isAvailable = DATA LOCAL NUMERIC(INTEGER);
+quantity = DATA LOCAL NUMERIC(INTEGER);
+price = DATA LOCAL NUMERIC(INTEGER);
+packageCode = DATA LOCAL NUMERIC(INTEGER);
+externalId = DATA LOCAL STRING(INTEGER);
+spicId = DATA LOCAL STRING(INTEGER);
+
+FORM responseItems
+    OBJECTS failed = INTEGER
+    PROPERTIES(failed) externalId, message
+
+    OBJECTS updated = INTEGER
+    PROPERTIES(updated) isAvailable, quantity, price, packageCode, externalId, spicId
+;
+
+updateProducts 'Обновить продукты(магазин)'(DepartmentStore ds) {
+    LOCAL response = FILE ();
+    auth();
+    headers('Authorization-token') <- 'express24:' + accessTokenExpress24();
+    sort(Sku s) <- PARTITION SUM 1 IF onlineExpress24(s) ORDER s;
+    IF (GROUP SUM 1 IF onlineExpress24(Sku s)) >= 1700 THEN {
+        LOCAL maxSku = INTEGER ();
+        LOCAL maxStep = INTEGER ();
+        maxSku() <- GROUP MAX sort(Sku s);
+        maxStep() <- (maxSku() / 1700) (+) 1 IF mod(maxSku(), 1700);
+        FOR iterate(INTEGER i, 0, maxStep() - 1) DO{
+            EXPORT updateProducts OBJECTS d = ds FILTERS s = idExpress24(ds), currentPrice(products, ds), (sort(products) > (i * 1700) AND sort(products) <= ((i + 1) * 1700)) JSON;
+            TRY {
+                EXTERNAL HTTP PUT 'https://express24.uz/api/external/update-products' HEADERS headers PARAMS exportFile() TO response;
+                IMPORT responseItems JSON FROM response();
+                FOR message(INTEGER ii) AND externalId(ii) DO MESSAGE 'Не выгружен ' +  externalId(ii) + ' ' + message(ii) NOWAIT;
+            }
+            CATCH{
+                fileToString(response());
+                MESSAGE CONCAT ' : ', 'Ошибка выгрузки', 'Шаг ' + (i + 1) + ' из ' + maxStep(), messageCaughtException(), resultString();
+            }
+            
+        }
+    } ELSE{
+        EXPORT updateProducts OBJECTS d = ds FILTERS s = idExpress24(ds),  currentPrice(products, ds) JSON;
+        TRY EXTERNAL HTTP PUT 'https://express24.uz/api/external/update-products' HEADERS headers PARAMS exportFile() TO response;
+        CATCH{
+            fileToString(response());
+            MESSAGE CONCAT ' : ', 'Ошибка выгрузки', 'Шаг 1 из 1', messageCaughtException(), resultString();
+        }
+    }
+}
+
+updateProducts 'Обновить продукты(по всем магазинам)' (){
+    FOR idExpress24(DepartmentStore d) DO updateProducts(d);
+}
+updateProductsSelect 'Обновить продукты(отм)' (){
+    FOR idExpress24(DepartmentStore d) AND in(d) DO updateProducts(d);
+}
+
+EXTEND FORM internetCatalogs
+    PROPERTIES (d) updateProducts TOOLBAR DRAW d
+;
+
+
+FORM stopList
+    OBJECTS s = STRING EXTID 'branches' IN data
+    PROPERTIES VALUE (s) EXTID 'value'
+
+    OBJECTS d = DepartmentStore EXTID 'data', products = Item EXTID 'options' IN data
+    PROPERTIES  = IF stopList(products, d) THEN 0 ELSE 1 EXTID 'isActive', = id(products) EXTID 'externalId'
+    FILTERS onlineExpress24(products), stopList(products, d)
+;
+
+sendStopList 'Выгрузить стоп-лист'(DepartmentStore ds){
+    LOCAL response = FILE ();
+    auth();
+    headers('Authorization-token') <- 'express24:' + accessTokenExpress24();
+    EXPORT stopList OBJECTS d = ds FILTERS s = idExpress24(ds) JSON;
+    open(exportFile());
+    TRY {
+        EXTERNAL HTTP PUT 'https://express24.uz/api/external/update-offers' HEADERS headers PARAMS exportFile() TO response;
+        open(response());
+    }
+    CATCH {
+        fileToString(response());
+        MESSAGE CONCAT '\n', 'Ошибка выгрузки стоп-листа', name(ds), messageCaughtException(), resultString();
+    }
+}
+
+EXTEND FORM internetCatalogs
+    OBJECTS is = Item
+    PROPERTIES (is) READONLY id, name 
+    PROPERTIES stopList(is, d), stock(is, d)
+    FILTERS onlineExpress24(is)
+;
+
+DESIGN internetCatalogs{
+    express24{
+        BOX (d){
+            fill = 0.5;
+        }
+        fill = 1;
+        MOVE BOX (is);
+    }
+}
+
+
+//-----------------------------------Заказы-----------------------------------//
+
+GROUP delivery;
+GROUP address : delivery;
+GROUP region : address;
+GROUP payment;
+GROUP store;
+GROUP branch : store;
+GROUP user;
+
+lon = DATA LOCAL NUMERIC();
+text = DATA LOCAL STRING();
+name = DATA LOCAL STRING();
+id = DATA LOCAL NUMERIC();
+lat = DATA LOCAL NUMERIC();
+price = DATA LOCAL NUMERIC();
+comment = DATA LOCAL STRING();
+type = DATA LOCAL NUMERIC();
+total_price = DATA LOCAL NUMERIC();
+order_comment = DATA LOCAL STRING();
+created_at = DATA LOCAL ZDATETIME();
+id1 = DATA LOCAL STRING();
+status = DATA LOCAL NUMERIC();
+id2 = DATA LOCAL STRING[50]();
+external_id = DATA LOCAL STRING ();
+external_id1 = DATA LOCAL STRING();
+name1 = DATA LOCAL STRING();
+status1 = DATA LOCAL STRING();
+price1 = DATA LOCAL NUMERIC(INTEGER);
+qty = DATA LOCAL NUMERIC(INTEGER);
+name2 = DATA LOCAL STRING(INTEGER);
+external_id2 = DATA LOCAL STRING(INTEGER);
+id3 = DATA LOCAL NUMERIC(INTEGER);
+productsParams = DATA LOCAL INTEGER(INTEGER);
+name3 = DATA LOCAL STRING(INTEGER);
+paramsOptions = DATA LOCAL INTEGER(INTEGER);
+price2 = DATA LOCAL NUMERIC(INTEGER);
+name4 = DATA LOCAL STRING(INTEGER);
+external_id3 = DATA LOCAL NUMERIC(INTEGER);
+id4 = DATA LOCAL NUMERIC(INTEGER);
+external_id4 = DATA LOCAL NUMERIC(INTEGER);
+id5 = DATA LOCAL NUMERIC(INTEGER);
+
+FORM webhookOrder
+    PROPERTIES() total_price, order_comment, created_at, id2 EXTID 'id', status1 EXTID 'status'
+    PROPERTIES() IN delivery price, comment, type
+    PROPERTIES() IN address lon, text, lat
+    PROPERTIES() IN region name, id
+    PROPERTIES() IN payment id1 EXTID 'id', status
+    PROPERTIES() IN store external_id
+    PROPERTIES() IN branch external_id1 EXTID 'external_id'
+    PROPERTIES() IN user name1 EXTID 'name'
+
+    OBJECTS products = INTEGER
+    PROPERTIES(products) price1 EXTID 'price', qty, name2 EXTID 'name', external_id2 EXTID 'external_id', id3 EXTID 'id'
+
+    OBJECTS params = INTEGER
+    FILTERS productsParams(params) == products
+    PROPERTIES(params) name3 EXTID 'name', external_id4 EXTID 'external_id', id5 EXTID 'id'
+    FILTERS imported(params)
+
+    OBJECTS options = INTEGER
+    FILTERS paramsOptions(options) == params
+    PROPERTIES(options) price2 EXTID 'price', name4 EXTID 'name', external_id3 EXTID 'external_id', id4 EXTID 'id'
+    FILTERS imported(options)
+;
+
+importOrder(FILE f){
+    IMPORT webhookOrder JSON FROM f;
+    IF status1() = 'courier_accepted' OR status1() = 'courier_profit' AND status() = 1 THEN{
+        logToFile('express24', status1());
+        IF NOT internetOrder(id2()) AND id2() THEN NEW o = InternetOrder{
+            id(o) <- id2();
+            printToLog(id(o));
+        }
+        FOR InternetOrder o = internetOrder(id2()) DO{
+            supplierStock(o) <- express24Store(external_id1());
+            carrier(o) <- carrier('express24');
+            number(o) <- id2();
+            isPosted(o) <- TRUE;
+            deliverySumInternetOrder(o) <- price();
+            customerComment(o) <- order_comment();
+            addressInternetCustomer(o) <- CONCAT ' - ', text(), comment();
+            nameInternetCustomer(o) <- name1();
+        }
+        FOR external_id2(INTEGER i) AND NOT internetOrderDetail(id2() + '_' + external_id2(i))
+            AND InternetOrder o = internetOrder(id2()) NEW d = InternetOrderDetail DO{
+
+            id(d) <- id2() + '_' + external_id2(i);
+            internetOrder(d) <- o;
+
+        }
+        FOR external_id2(INTEGER i) AND InternetOrderDetail d = internetOrderDetail(id2() + '_' + external_id2(i)) AND internetOrder(id2()) = internetOrder(d) DO{
+            sku(d) <- sku(external_id2(i));
+            price(d) <- price1(i);
+            quantity(d) <- qty(i);
+        }
+        APPLY;
+    }
+}
+express24_webhook(FILE f){
+    logToFile('express24', f);
+    LOCAL newOrder = STRING ();
+    LOCAL changedOrder = STRING ();
+    LOCAL eventId = STRING ();
+    IMPORT JSON FROM f TO () eventId = event_id, newOrder = new_order, changedOrder = order_changed;
+    stringToFile( OVERRIDE newOrder(), changedOrder());
+    importOrder(resultFile());
+}@@noauth;
+
+//управление филиалами
+isActive 'Вкл.' = DATA BOOLEAN (DepartmentStore);
+
+getStatusBranches 'Получить данные о филиалах'() {
+    NEWSESSION {
+        LOCAL response = FILE ();
+        auth();
+        headers('Authorization-token') <- 'express24:' + accessTokenExpress24();
+        EXTERNAL HTTP GET 'https://express24.uz/api/external/branches' HEADERS headers TO response;
+        LOCAL branch = STRING(INTEGER);
+        LOCAL status = STRING (INTEGER);
+        IMPORT JSON FROM response() TO branch = branch_id, status = is_active;
+        FOR DepartmentStore ds = express24Store(branch(INTEGER i)) DO
+            isActive(ds) <- TRUE WHERE status(i) = 'Y';
+        APPLY;
+    }
+}
+
+isActive = DATA LOCAL STRING();
+
+FORM changeStatus
+    OBJECTS s = STRING EXTID 'branches' IN data
+    PROPERTIES VALUE (s) EXTID 'value', isActive()
+;
+
+changeStatus(DepartmentStore ds){
+    LOCAL response = FILE ();
+    auth();
+    headers('Authorization-token') <- 'express24:' + accessTokenExpress24();
+    isActive(ds) <- NOT isActive(ds);
+    isActive() <- IF isActive(ds) THEN 'Y' ELSE 'N';
+    EXPORT changeStatus FILTERS s = idExpress24(ds) JSON;
+    EXTERNAL HTTP PUT 'https://express24.uz/api/external/branches' HEADERS headers PARAMS exportFile() TO response;
+}
+captionChangeStatus (DepartmentStore ds) = IF isActive(ds) THEN 'Отключить' ELSE 'Включить';
+
+EXTEND FORM internetCatalogs
+    PROPERTIES (d) isActive READONLY, changeStatus HEADER captionChangeStatus(d) TOOLBAR DRAW d
+    PROPERTIES getStatusBranches() TOOLBAR DRAW d
+;
+
+//v2
+tokenV2Express24 'Токен Express24 V2' = DATA STRING ();
+
+externalIDExpress24 'ExternalID' = DATA STRING (DepartmentStore);
+idV2 'ID'= DATA STRING (DepartmentStore);
+express24StoreV2 = GROUP MAX DepartmentStore d BY externalIDExpress24(d);
+
+
+getStatusBranchesV2 'Получить данные о филиалах'() {
+    NEWSESSION {
+        LOCAL response = FILE ();
+        headers('Authorization') <- 'Bearer:' + tokenV2Express24();
+        EXTERNAL HTTP GET 'https://express24.uz/external/api/v2/branches' HEADERS headers TO response;
+        LOCAL externalId = STRING(INTEGER);
+        LOCAL idExpress = STRING (INTEGER);
+        LOCAL status = BOOLEAN (INTEGER);
+        IMPORT JSON FROM response() TO externalId = externalID, idExpress = id, status = isActive;
+        FOR DepartmentStore ds = express24StoreV2(externalId(INTEGER i)) DO{
+            isActive(ds) <- status(i);
+            idV2(ds) <- idExpress(i);
+        }
+        APPLY;
+    }
+}
+
+EXTEND FORM internetCatalogs
+    OBJECTS dsEx2 = DepartmentStore
+    PROPERTIES (dsEx2) name READONLY, idV2, externalIDExpress24, isActive
+    PROPERTIES getStatusBranchesV2() TOOLBAR DRAW dsEx2
+;
+
+DESIGN internetCatalogs{
+    tabContainer{
+        NEW expressV2{
+            caption = 'Express24V2';
+            MOVE BOX (dsEx2);
+        }
+    }
+}
+
+//categories
+idExpress24 'ID Express24' = DATA STRING (CustomGroup);
+
+EXTEND FORM customGroups
+    PROPERTIES (g) READONLY idExpress24 SHOWIF customGroupType(g) = expressGroupType();
+;
+
+minLevelCategory 'Минимальный уровень категорий' = DATA INTEGER ();
+
+EXTEND FORM integrationData
+    PROPERTIES minLevelCategory(), tokenV2Express24()
+;
+DESIGN integrationData{
+    express24{
+        NEW express24V2{
+            MOVE PROPERTY(tokenV2Express24());
+            MOVE PROPERTY (minLevelCategory());
+            
+        }
+    }
+}
+
+maxLevel = GROUP MAX level(CustomGroup c) IF customGroupType(c) = expressGroupType();
+
+uploadCategories 'Выгрузка категорий' (){
+    FOR iterate(INTEGER i, minLevelCategory(), maxLevel()) DO{
+        FOR customGroupType(CustomGroup c) = expressGroupType() AND NOT idExpress24(c) AND level(c) = i DO NEWSESSION {
+            LOCAL url = STRING();
+            IF level(c) = minLevelCategory() THEN{
+                url() <- 'https://express24.uz/external/api/v2/categories';
+            } ELSE {
+                IF idExpress24(parent(c)) THEN {
+                    url() <- ('https://express24.uz/external/api/v2/categories/' + idExpress24(parent(c)) + '/subs');
+                } 
+            }
+            IF url() THEN{
+                LOCAL response = FILE();
+                headers('Authorization') <- 'Bearer ' + tokenV2Express24();
+                EXPORT JSON FROM externalID = id(c), name = name(c), isActive = active(c), sort = 0;
+                EXTERNAL HTTP POST url() HEADERS headers PARAMS exportFile() TO response;
+                LOCAL id = STRING ();
+                IMPORT JSON FROM response() TO() id = id;
+                idExpress24(c) <- id();
+                APPLY;
+            }
+        }
+    }
+}
+
+
+//products
+GROUP fiscalization;
+//
+priceExress24 = ABSTRACT NUMERIC (Item);
+
+FORM createProduct
+    OBJECTS i = Item PANEL
+    PROPERTIES = OVERRIDE name(i), '' EXTID 'name', valueVAT(i) EXTID 'vat', 
+        = OVERRIDE id(i), '' EXTID 'externalID', = IF i IS Item THEN name(i) EXTID 'description', 
+        = idExpress24(onlineExpress24(i)) EXTID 'categoryID', priceExress24(i) EXTID 'price'
+
+    PROPERTIES IN fiscalization = ikpu(i) EXTID 'spicID', = IF i IS Item THEN 0 EXTID 'packageCode'
+    OBJECTS images = Item
+    PROPERTIES = IF urlHttpAccess(images) THEN TRUE EXTID 'isPreview' , urlHttpAccess(images) EXTID 'url'
+    FILTERS urlHttpAccess(images) AND images = i
+    
+    OBJECTS ds = DepartmentStore EXTID 'attachedBranches'
+    PROPERTIES = IF stock(i, ds) > 0 THEN TTRUE ELSE TFALSE EXTID 'isAvailable', = OVERRIDE stock(i, ds), 0 EXTID 'qty', idV2(ds) EXTID 'id',
+        externalIDExpress24(ds)  EXTID 'externalID', active(ds) EXTID 'isActive'
+    FILTERS idV2(ds) AND externalIDExpress24(ds)
+;
+
+idExpress24 'ID Express24' = DATA STRING (Item);
+dateTimeUpdateExpress24 = DATA DATETIME (Item);
+
+EXTEND FORM items
+    PROPERTIES (i) READONLY idExpress24
+;
+
+createProduct 'Создать товар' (Item i){
+    LOCAL response = FILE();
+    headers('Authorization') <- 'Bearer ' + tokenV2Express24();
+    EXPORT createProduct JSON;
+    EXTERNAL HTTP POST 'https://express24.uz/external/api/v2/products' HEADERS headers PARAMS exportFile() TO response;
+    LOCAL id = STRING ();
+    IMPORT JSON FROM response() TO() id = id;
+    idExpress24(i) <- id();
+    APPLY;
+}
+
+updateProduct 'Обновить товар' (Item i){
+    IF idExpress24(i) THEN {
+        LOCAL response = FILE();
+        headers('Authorization') <- 'Bearer ' + tokenV2Express24();
+        EXPORT createProduct JSON;
+        EXTERNAL HTTP PATCH 'https://express24.uz/external/api/v2/products/' + idExpress24(i) HEADERS headers PARAMS exportFile() TO response;
+        LOCAL id = STRING ();
+        IMPORT JSON FROM response() TO() id = id;
+        IF id() THEN {
+            dateTimeUpdateExpress24(i) <- currentDateTime();
+            APPLY;
+        } ELSE MESSAGE 'Ошибка обновления товара' + id(i) NOWAIT;
+    }
+}

@@ -1,0 +1,558 @@
+MODULE BarcodeRequest;
+
+REQUIRE ItemFashionTextile, ItemDescription, CustomsGroupItem, EDIGTIN; 
+
+PRIORITY Item;
+
+
+@defineOperation(' (заявка на EAN)');
+
+@defineOperationRole();
+
+CLASS BarcodeRequest 'Заявка на EAN';
+TABLE barcodeRequest (BarcodeRequest);
+
+dateTime 'Дата/время' = DATA DATETIME (BarcodeRequest);
+date 'Дата' (BarcodeRequest p) = toDate(dateTime(p)) IN id;
+time 'Время' (BarcodeRequest p) = toTime(dateTime(p));
+
+number 'Номер' = DATA STRING[30](BarcodeRequest) IN id;
+series 'Серия' = DATA BPSTRING[2](BarcodeRequest);
+
+isSent 'Отправлен' = DATA BOOLEAN (BarcodeRequest);
+dateTimeSent 'Дата/время отправки' = DATA DATETIME (BarcodeRequest);
+
+isReceived 'Получен' = DATA BOOLEAN (BarcodeRequest);
+dateTimeReceived 'Дата/время получения' = DATA DATETIME (BarcodeRequest);
+
+operation = DATA Operation (BarcodeRequest);
+nameOperation 'Операция'(BarcodeRequest b) = name(operation(b));
+
+isDraft 'Предварительная' = DATA BOOLEAN (BarcodeRequest);
+isClosed 'Закрыт' = DATA BOOLEAN (BarcodeRequest);
+
+close 'Закрыть' (BarcodeRequest o)  {
+    NEWSESSION { isClosed(o) <- TRUE; apply(); }
+} TOOLBAR CONFIRM;
+
+open 'Открыть' (BarcodeRequest o)  {
+    NEWSESSION { isClosed(o) <- NULL; apply(); }
+} TOOLBAR CONFIRM;
+
+@defineNumeratedDefault(BarcodeRequest, 'Заявки на EAN', 'Е');
+
+isTrackingItem 'Подлежащие прослеживанию товары' = DATA BOOLEAN (Operation) PREREAD;
+
+EXTEND FORM operation
+    PROPERTIES(o) isTrackingItem
+;
+
+DESIGN operation {
+    tabContainer {
+        NEW paramsContainer {
+            caption = 'Параметры';
+            MOVE PROPERTY(isTrackingItem(o));
+        }
+    }
+}
+
+isTrackingItem(BarcodeRequest b) = isTrackingItem(operation(b));
+
+CLASS BarcodeRequestDetail 'Cтрока заявки на EAN';
+TABLE barcodeRequestDetail (BarcodeRequestDetail);
+
+barcodeRequest = DATA BarcodeRequest (BarcodeRequestDetail) NONULL DELETE INDEXED;
+
+isClosed(BarcodeRequestDetail d) = isClosed(barcodeRequest(d));
+dateTime 'Дата/время'= DATA DATETIME (BarcodeRequestDetail);
+
+operation(BarcodeRequestDetail d) = operation(barcodeRequest(d));
+
+@defineDocumentDetailIndex(barcodeRequest, BarcodeRequestDetail);
+
+item = DATA Item (BarcodeRequestDetail) NONULL;
+nameItem 'Товар'(BarcodeRequestDetail d) = name(item(d)) IN id;
+idArticleItem 'Модель'(BarcodeRequestDetail d) = id(article(item(d)));
+idBarcodeItem 'Штрихкод товара'(BarcodeRequestDetail d) = idBarcode(item(d));
+
+nameSizeItem 'Размер'(BarcodeRequestDetail d) = nameSize(item(d));
+idColorItem 'Код цвета'(BarcodeRequestDetail d) = idColor(item(d));
+nameColorItem 'Цвет'(BarcodeRequestDetail d) = nameColor(item(d));
+nameSortItem 'Сорт'(BarcodeRequestDetail d) = nameSort(item(d));
+nameGenderItem 'Пол'(BarcodeRequestDetail d) = nameGender(item(d));
+nameArticleKind 'Вид изделия'(BarcodeRequestDetail d) = fullName(articleKind(article(item(d))));
+
+nameBrand 'Бренд' = ABSTRACT STRING (BarcodeRequestDetail);
+itemKindString 'Разновидность' = ABSTRACT STRING (BarcodeRequestDetail);
+
+nameGOST 'ГОСТ' = ABSTRACT ISTRING[30] (BarcodeRequestDetail);
+
+overCodeOKRB = ABSTRACT ISTRING[20](BarcodeRequestDetail);
+codeOKRB 'Код ОКРБ' (BarcodeRequestDetail d) = OVERRIDE overCodeOKRB(d), codeOKRB(articleKind(item(d)));
+
+codeCustomsGroup 'Код ТН ВЭД' (BarcodeRequestDetail d) = codeCustomsGroupDefaultCountry(item(d));
+compositionItem 'Состав'(BarcodeRequestDetail d) = composition(item(d)) CHARWIDTH 20;
+
+barcodeString 'Полученный штрихкод' = DATA STRING[15](BarcodeRequestDetail);
+
+countBarcodeRequestDetail 'Кол-во строк' (o) = GROUP SUM 1 BY barcodeRequest(BarcodeRequestDetail d) IN documentSum;
+countNotBarcodeItem 'Кол-во товаров без штрихкодов' (o) = GROUP SUM 1 IF item(BarcodeRequestDetail d) AND NOT idBarcode(item(d)) BY barcodeRequest(d);
+
+codeGPC1 'Код сегмента' = ABSTRACT STRING[10](BarcodeRequestDetail);
+codeGPC2 'Код семейства' = ABSTRACT STRING[10](BarcodeRequestDetail);
+codeGPC3 'Код класса' = ABSTRACT STRING[10](BarcodeRequestDetail);
+codeGPC4 'Код брика' = ABSTRACT STRING[10](BarcodeRequestDetail);
+
+CONSTRAINT SETCHANGED (item(BarcodeRequestDetail d)) AND [ GROUP SUM 1 BY item(BarcodeRequestDetail bd), barcodeRequest(bd)](item(d), barcodeRequest(d)) > 1
+    MESSAGE 'В заявке на штрихкод товар не должен повторяться';
+
+CONSTRAINT BarcodeRequestDetail d IS BarcodeRequestDetail AND NOT item(d)
+    MESSAGE 'Для строки заявки на штрихкод должен быть задан SKU';
+
+disableIsTrackingItemControl = ABSTRACT BOOLEAN (BarcodeRequestDetail);
+
+CONSTRAINT (SETCHANGED(item(BarcodeRequestDetail d)) OR SETCHANGED(operation(d))) AND isTrackingItem(operation(d)) AND NOT isTrackingCustomsGroupOnly(item(d))
+    AND NOT disableIsTrackingItemControl(d)
+    MESSAGE 'В заявке на EAN с данной операцией должны быть только подлежащие прослеживанию товары';
+
+@defineOption(allowBarcodeRequestNotOperation, 'Разрешить отправку заявок на EAN без операции', barcodeBox);
+
+@defineOption(allowTrackingItemsNotSplit, 'Разрешить добавлять прослеживаемые товары в заявки на EAN без такого признака', barcodeBox);
+
+CONSTRAINT (SETCHANGED(item(BarcodeRequestDetail d)) OR SETCHANGED(operation(d))) AND operation(d) AND NOT isTrackingItem(operation(d)) AND isTrackingCustomsGroupOnly(item(d))
+    AND NOT allowTrackingItemsNotSplit()
+    MESSAGE 'В заявке на EAN с данной операцией должны быть только не подлежащие прослеживанию товары';
+
+writeBarcodes 'Записать штрихкоды из заявки в товары'(BarcodeRequest br)  {
+    NEWSESSION {
+        LOCAL count = INTEGER();
+        count() <- [GROUP SUM 1 IF barcodeString(BarcodeRequestDetail d) AND NOT (incorrectBarcode(barcodeString(d)) AND NOT allowIncorrectBarcode()) BY barcodeRequest(d)](br);
+        LOCAL countNotBarcode = INTEGER();
+        countNotBarcode() <- [GROUP SUM 1 IF barcodeString(BarcodeRequestDetail d) AND (incorrectBarcode(barcodeString(d)) AND NOT allowIncorrectBarcode()) BY barcodeRequest(d)](br);
+
+        FOR barcodeString(BarcodeRequestDetail d) AND barcodeRequest(d) == br AND NOT (incorrectBarcode(barcodeString(d)) AND NOT allowIncorrectBarcode()) DO {
+            IF NOT barcode(barcodeString(d)) THEN {
+                NEW b = Barcode {
+                    id(b) <- barcodeString(d);
+                    sku(b) <- item(d);
+                    barcode(item(d)) <- b;
+                }
+            }
+            ELSE {
+                barcode(item(d)) <- barcode(barcodeString(d));
+            }
+            GTIN(item(d)) <- STRING[14](barcodeString(d)) WHERE substr(barcodeString(d), 1, 2) != '25';
+        }
+
+        ASK CONCAT ' ', 'Записано', (OVERRIDE count(), 0), 'штрихкодов.',
+                IF countNotBarcode() > 0 THEN '\nВ заявке найдено ' + countNotBarcode() + ' некорректных штрихкодов.',
+                IF countNotBarcodeItem(br) > 0 THEN '\nВ заявке осталось ' + countNotBarcodeItem(br) + ' товаров без штрихкодов.',
+            '\nЗакрыть заявку?'  DO {
+            isClosed(br) <- TRUE;
+        }
+
+        APPLY;
+    }
+}
+
+barcodeStringBackground(BarcodeRequestDetail d) = CASE WHEN incorrectBarcode(barcodeString(d)) THEN RGB(255,200,216)
+    WHEN [ GROUP SUM 1 BY id(Barcode b) ](barcodeString(d)) AND NOT barcodeString(d) == idBarcodeItem(d) THEN RGB(255,200,216)
+    WHEN barcodeString(d) AND NOT barcodeString(d) == idBarcodeItem(d) THEN RGB(255,255,128);
+
+FORM barcodeRequest 'Заявка на EAN'
+    OBJECTS p 'Шапка документа' = BarcodeRequest PANEL
+    PROPERTIES (p) number, dateTime, nameOperation, isSent, dateTimeSent, isReceived, dateTimeReceived, countBarcodeRequestDetail, isDraft
+
+    OBJECTS d = BarcodeRequestDetail
+    PROPERTIES (d) index, dateTime, barcodeString BACKGROUND barcodeStringBackground(d), idBarcodeItem READONLY, nameItem, idArticleItem
+    PROPERTIES (d) READONLY nameSizeItem, nameColorItem, nameSortItem, nameGenderItem, codeCustomsGroup, compositionItem, nameArticleKind, codeOKRB, codeGPC3, codeGPC4
+    PROPERTIES (d) NEW, deleted = DELETE GRID
+    FILTERS  barcodeRequest(d) == p
+
+    EDIT BarcodeRequest OBJECT p
+;
+
+DESIGN barcodeRequest {
+    BOX {
+        size = (1024, 768);
+        NEW mainTabbed {
+            tabbed = TRUE;
+            fill = 1;
+            NEW documentBox {
+                fill = 1;
+                caption = 'Заявка на EAN';
+                NEW headerDocumentBox {
+                    horizontal = TRUE;
+
+                    NEW headerRow {
+                        fill = 1;
+                        NEW mainAttributes {
+                            horizontal = TRUE;
+                            MOVE PROPERTY(number(p));
+                            MOVE PROPERTY(dateTime(p));
+                            MOVE PROPERTY(nameOperation(p));
+                            MOVE PROPERTY(countBarcodeRequestDetail(p));
+                            MOVE PROPERTY(isDraft(p));
+                        }
+                        NEW sentReceived {
+                            horizontal = TRUE;
+                            NEW sent {
+                                caption = 'Отправка';
+                                horizontal = TRUE;
+                                MOVE PROPERTY(isSent(p));
+                                MOVE PROPERTY(dateTimeSent(p));
+                            }
+                            NEW received {
+                                caption = 'Получение';
+                                horizontal = TRUE;
+                                MOVE PROPERTY(isReceived(p));
+                                MOVE PROPERTY(dateTimeReceived(p));
+                            }
+                        }
+                    }
+                }
+
+                NEW specificationBox {
+                    fill = 1;
+                    tabbed = TRUE;
+                    MOVE BOX(d) {
+                        caption = 'Товары';
+                        PROPERTY (nameSortItem(d)){charWidth = 5;}
+                    }
+                }
+            }
+        }
+    }
+    MOVE TOOLBARBOX;
+}
+
+WHEN LOCAL SET (BarcodeRequest p IS BarcodeRequest) AND NOT CHANGED (dateTime(p)) DO
+    dateTime(p) <- currentDateTime();
+
+WHEN LOCAL SET (BarcodeRequestDetail d IS BarcodeRequestDetail) AND NOT CHANGED (dateTime(d)) DO
+    dateTime(d) <- dateTime(barcodeRequest(d));
+
+WHEN SET (isSent(BarcodeRequest b)) AND NOT CHANGED (dateTimeSent(b))DO
+    dateTimeSent(b) <- currentDateTime();
+
+WHEN DROPPED (isSent(BarcodeRequest b)) DO
+    dateTimeSent(b) <- NULL;
+
+WHEN SET (isReceived(BarcodeRequest b)) AND NOT CHANGED (dateTimeReceived(b))DO
+    dateTimeReceived(b) <- currentDateTime();
+
+WHEN DROPPED (isReceived(BarcodeRequest b)) DO
+    dateTimeReceived(b) <- NULL;
+
+filterDateFrom 'Дата с' = DATA LOCAL DATE ();
+filterDateFrom (BarcodeRequest s) = date(s) >= filterDateFrom() OR NOT filterDateFrom();
+
+filterDateTo 'Дата по' = DATA LOCAL DATE ();
+filterDateTo (BarcodeRequest s) = date(s) <= filterDateTo() OR NOT filterDateTo();
+
+filterBarcodeRequestOperation  = DATA LOCAL Operation ();
+nameFilterBarcodeRequestOperation 'Операция' = name(filterBarcodeRequestOperation()) CHARWIDTH 15;
+filterOperation (BarcodeRequest i) = operation(i) == filterBarcodeRequestOperation() OR NOT filterBarcodeRequestOperation();
+
+FORM barcodeRequests 'Заявки на EAN'
+    PROPERTIES() filterDateFrom, filterDateTo, nameFilterBarcodeRequestOperation
+
+    OBJECTS p = BarcodeRequest
+    PROPERTIES (p) READONLY isClosed
+    PROPERTIES (p) READONLY number, date, time, nameOperation, isDraft, isSent, dateTimeSent, isReceived, dateTimeReceived, countBarcodeRequestDetail
+    PROPERTIES (p) SHOWIF (isSent(p) AND NOT isClosed(p)) writeBarcodes
+    PROPERTIES (p) close SHOWIF NOT isClosed(p), open SHOWIF isClosed(p)
+    PROPERTIES (p) NEWSESSION NEW
+    PROPERTIES (p) NEWSESSION SHOWIF NOT isClosed(p) EDIT, DELETE
+    FILTERS filterDateFrom(p), filterDateTo(p),
+        filterOperation(p)
+
+    OBJECTS d = BarcodeRequestDetail
+    PROPERTIES (d) READONLY index, dateTime, barcodeString BACKGROUND barcodeStringBackground(d), idBarcodeItem, nameItem, idArticleItem,
+        nameSizeItem, nameColorItem, nameSortItem, nameGenderItem, codeCustomsGroup, compositionItem, nameArticleKind, codeOKRB, codeGPC3, codeGPC4
+    FILTERS  barcodeRequest(d) == p
+
+    FILTERGROUP open FILTER 'Открытые' NOT isClosed(p) DEFAULT
+;
+
+DESIGN barcodeRequests {
+    NEW mainBox  BEFORE TOOLBARBOX {
+        fill = 1;
+        NEW top{
+            fill = 1;
+            NEW topFilters{
+                horizontal = TRUE;
+                NEW dates {
+                    caption = 'Период';
+                    horizontal = TRUE;
+                    MOVE PROPERTY (filterDateFrom());
+                    MOVE PROPERTY (filterDateTo());
+                }
+                NEW filters {
+                    caption = 'Фильтры';
+                    horizontal = TRUE;
+                    MOVE PROPERTY (nameFilterBarcodeRequestOperation());
+                }
+            }
+            NEW first {
+                fill = 1;
+                MOVE BOX (p);
+            }
+        }
+        NEW second {
+            tabbed = TRUE;
+            fill = 1;
+            MOVE BOX (d){
+                PROPERTY (nameSortItem(d)){charWidth = 5;}
+            }
+
+            NEW action {
+                caption = 'Действия';
+                fill = 1;
+            }
+        }
+    }
+}
+
+NAVIGATOR {
+    stockNavigator {
+        NEW FOLDER barcodeRequest 'Заявки на EAN'{
+            NEW BarcodeRequest.operations;
+            NEW barcodeRequests;
+        }
+    }
+}
+
+ignoreBarcodeExists 'Игнорировать наличие штрихкодов товара' = DATA BOOLEAN (BarcodeRequest);
+
+CONSTRAINT SETCHANGED (item(BarcodeRequestDetail d)) AND NOT ignoreBarcodeExists(barcodeRequest(d)) AND barcode(item(d))
+    MESSAGE 'В заявку на EAN можно добавлять только товары без штрихкода';
+
+excel 'Исходящий файл заявки на EAN' (BarcodeRequest) = DATA EXCELFILE (BarcodeRequest);
+
+saveExcel 'Загрузить исходящий файл' (BarcodeRequest b)  {
+    NEWSESSION {
+        IF excel(b) THEN {
+            ASK 'У заявки уже есть сохраненный исходящий Excel-файл. Загрузить другой файл?' DO {
+                INPUT = excel(b) CHANGE;
+            }
+        } ELSE INPUT = excel(b) CHANGE;
+        APPLY;
+    }
+}
+
+openExcel 'Просмотреть исходящий файл' (BarcodeRequest b)  { open(excel(b)); }
+
+inExcel 'Полученный файл заявки на EAN' (BarcodeRequest) = DATA EXCELFILE (BarcodeRequest);
+openInExcel 'Просмотреть полученный файл' (BarcodeRequest b)  { open(inExcel(b)); }
+
+quantityDefault 'Количество товара' = DATA STRING[5]();
+codeGLNCompany 'Код GLN организации' = DATA STRING[15]();
+nameCompany 'Наименование организации' = DATA STRING[20]();
+taxIdCompany 'Идентификатор налогоплательщика организации' = DATA STRING[15]();
+minTemperature 'Минимальная температура хранения' = DATA STRING[5]();
+maxTemperature 'Максимальная температура хранения' = DATA STRING[5]();
+minHumidity 'Минимальная влажность хранения' = DATA STRING[5]();
+maxHumidity 'Максимальная влажность хранения' = DATA STRING[5]();
+conditions 'Другие условия хранения' = DATA STRING[60]() CHARWIDTH 50;
+requirements 'Требования' = DATA STRING[80]() CHARWIDTH 65;
+emailFromBarcodeRequest 'Адрес отправителя e-mail для заявки на EAN' = DATA STRING[100]();
+emailHeaderBarcodeRequest 'Заголовок e-mail для заявки на EAN' = DATA STRING[100]();
+emailToBarcodeRequest 'Адрес получателя e-mail для заявки на EAN' = DATA STRING[100]();
+emailBCCBarcodeRequest 'Адрес получателя BCC копии e-mail заявки на EAN' = DATA STRING[100]();
+registerNumber 'Регистрационный номер пользователя системы ГС1 Беларуси' = DATA STRING[15]();
+dataRequestUser 'Заявку подготовил' = DATA STRING();
+
+EXTEND FORM options
+    PROPERTIES() quantityDefault, codeGLNCompany, nameCompany, taxIdCompany, minTemperature, maxTemperature, minHumidity, maxHumidity, conditions, requirements,
+        emailFromBarcodeRequest, emailToBarcodeRequest, emailBCCBarcodeRequest, registerNumber, emailHeaderBarcodeRequest, dataRequestUser
+;
+
+DESIGN options {
+    barcodeBox {
+        NEW barcodeRequest {
+            caption = 'Значения по умолчанию для заявки на штрихкод';
+            MOVE PROPERTY(codeGLNCompany());
+            MOVE PROPERTY(nameCompany());
+            MOVE PROPERTY(taxIdCompany());
+            MOVE PROPERTY(quantityDefault());
+            MOVE PROPERTY(minTemperature());
+            MOVE PROPERTY(maxTemperature());
+            MOVE PROPERTY(minHumidity());
+            MOVE PROPERTY(maxHumidity());
+            MOVE PROPERTY(conditions());
+            MOVE PROPERTY(requirements());
+            MOVE PROPERTY(registerNumber());
+            MOVE PROPERTY(dataRequestUser());
+        }
+        MOVE PROPERTY(emailFromBarcodeRequest());
+        MOVE PROPERTY(emailToBarcodeRequest());
+        MOVE PROPERTY(emailHeaderBarcodeRequest());
+        MOVE PROPERTY(emailBCCBarcodeRequest());
+    }
+}
+
+overNetWeight = ABSTRACT NUMERIC[12,6](BarcodeRequestDetail);
+netWeight 'Масса нетто'(BarcodeRequestDetail d) = OVERRIDE overNetWeight(d), netWeight(item(d)), 0.0 IF d IS BarcodeRequestDetail;
+
+overGrossWeight = ABSTRACT NUMERIC[12,6](BarcodeRequestDetail);
+grossWeight 'Масса брутто'(BarcodeRequestDetail d) = OVERRIDE overGrossWeight(d), grossWeight(item(d)), 0.0 IF d IS BarcodeRequestDetail;
+
+overSendExcel ABSTRACT LIST (BarcodeRequest);
+
+sendExcel 'Отправить файл по почте' (BarcodeRequest b)  {
+    IF b IS BarcodeRequest AND NOT operation(b) AND NOT allowBarcodeRequestNotOperation() THEN {
+        MESSAGE 'У заявки не выбрана операция';
+        RETURN;
+    }
+    IF [ GROUP SUM 1 IF NOT codeCustomsGroup(BarcodeRequestDetail d) BY barcodeRequest(d)](b) THEN {
+        MESSAGE 'Не во всех товарах заполнен код ТН ВЭД. Файл не отправлен.';
+        RETURN;
+    }
+    IF [ GROUP SUM 1 IF NOT compositionItem(BarcodeRequestDetail d) BY barcodeRequest(d)](b) THEN {
+        MESSAGE 'Не во всех товарах заполнен состав. Файл не отправлен.';
+        RETURN;
+    }
+    IF [GROUP SUM 1 IF isTrackingItem(operation(BarcodeRequestDetail d)) AND NOT isTrackingCustomsGroupOnly(item(d)) AND NOT disableIsTrackingItemControl(d) BY barcodeRequest(d)](b) THEN {
+        MESSAGE 'В заявке с данной операцией должны быть только подлежащие прослеживанию товары';
+        RETURN;
+    }
+    IF [GROUP SUM 1 IF NOT isTrackingItem(operation(BarcodeRequestDetail d)) AND operation(d) AND isTrackingCustomsGroupOnly(item(d)) BY barcodeRequest(d)](b) AND NOT allowTrackingItemsNotSplit() THEN {
+        MESSAGE 'В заявке с данной операцией должны быть только не подлежащие прослеживанию товары';
+        RETURN;
+    }
+
+    overSendExcel(b);
+    
+    IF excel(b) THEN {
+        NEWSESSION NESTED LOCAL{
+            EMAIL
+                FROM emailFromBarcodeRequest()
+                SUBJECT emailHeaderBarcodeRequest()
+                TO emailToBarcodeRequest()
+                BCC emailBCCBarcodeRequest()
+                ATTACH excel(b) NAME OVERRIDE ltrim(number(b),'0'), '00000';
+
+            isSent(b) <- TRUE;
+            APPLY;
+        }
+    }
+    ELSE MESSAGE 'Файл не найден';
+}
+
+importFromFile 'Загрузить полученный файл' ABSTRACT (BarcodeRequest);
+
+extraNoNeedCreateNewRequest = ABSTRACT BOOLEAN(BarcodeRequestDetail);
+
+technicalRegulation = ABSTRACT TechnicalRegulation (Item);
+technicalRegulation = ABSTRACT TechnicalRegulation (Article);
+
+technicalRegulation 'Технический регламент ТС' (BarcodeRequestDetail d) = technicalRegulation(item(d));
+nameTechnicalRegulation 'Технический регламент ТС' (BarcodeRequestDetail d) = name(technicalRegulation(d));
+
+extraTrackingNoNeedCreateNewRequest (BarcodeRequestDetail d) = color(item(d)) AND technicalRegulation(item(d)) AND gender(item(d));
+
+needCreateNewRequest(BarcodeRequestDetail d) = d IS BarcodeRequestDetail AND NOT
+    (nameArticleKind(d) AND codeOKRB(d) != '' AND codeCustomsGroup(d) AND codeGPC3(d) AND codeGPC4(d) AND extraNoNeedCreateNewRequest(d) AND (extraTrackingNoNeedCreateNewRequest(d) OR NOT isTrackingItem(barcodeRequest(d))));
+
+needCreateNewRequest = GROUP SUM 1 IF needCreateNewRequest(BarcodeRequestDetail d) BY barcodeRequest(d);
+
+EXTEND FORM barcodeRequests
+    PROPERTIES (p) SHOWIF NOT (isClosed(p) OR needCreateNewRequest(p) OR isDraft(p)) saveExcel
+    PROPERTIES (p) SHOWIF NOT (isClosed(p) OR isDraft(p)) importFromFile
+    PROPERTIES (p) SHOWIF excel(p) openExcel
+    PROPERTIES (p) SHOWIF (NOT isClosed(p) AND NOT isSent(p) AND excel(p) AND NOT isDraft(p)) sendExcel
+    PROPERTIES (p) SHOWIF inExcel(p) openInExcel
+;
+
+DESIGN barcodeRequests {
+    action {
+        NEW action1 {
+            horizontal = TRUE;
+            NEW outFile {
+                caption = 'Исходящий Excel-файл';
+                MOVE PROPERTY(saveExcel(p));
+                MOVE PROPERTY(openExcel(p));
+                MOVE PROPERTY(sendExcel(p));
+            }
+            NEW inFile {
+                caption = 'Полученный Excel-файл';
+                MOVE PROPERTY(openInExcel(p));
+                MOVE PROPERTY(importFromFile(p));
+            }
+        }
+        NEW actionProcess {
+            horizontal = TRUE;
+            caption = 'Обработка выбранной заявки';
+            MOVE PROPERTY(writeBarcodes(p));
+        }
+        NEW actionOther {
+            horizontal = TRUE;
+        }
+    }
+}
+
+exportNewRequestLog ABSTRACT (BarcodeRequest);
+
+createNewRequest 'Товары с неполными данными в новую заявку' (BarcodeRequest br)  {
+    IF br IS BarcodeRequest AND NOT isClosed(br) AND NOT isSent(br) AND (GROUP SUM 1 IF needCreateNewRequest(BarcodeRequestDetail d) AND barcodeRequest(d) ==br) THEN {
+        NEWSESSION  {
+            NEW b = BarcodeRequest {
+                operation(b) <- operation(br);
+                isDraft(b) <- isDraft(br);
+                
+                FOR barcodeRequest(BarcodeRequestDetail d) == br AND needCreateNewRequest(d) NEW detail = BarcodeRequestDetail DO {
+                    barcodeRequest(detail) <-  b;
+                    item(detail) <- item(d);
+                }
+
+                exportNewRequestLog(br);    
+
+                DELETE BarcodeRequestDetail dd WHERE barcodeRequest(dd) == br AND needCreateNewRequest(dd);
+                SHOW barcodeRequest OBJECTS p = b MANAGESESSION DOCKED;
+            }
+        }
+    } ELSE {
+        MESSAGE 'Для создания новой заявки нет данных';
+    }
+}
+EXTEND FORM barcodeRequest
+    FILTERGROUP diff FILTER 'Несоответствие'  needCreateNewRequest(d) 'F9'
+;
+EXTEND FORM barcodeRequests
+    PROPERTIES (p) createNewRequest PANEL SHOWIF [ GROUP MIN BarcodeRequestDetail dd IF needCreateNewRequest(dd) BY barcodeRequest(dd)](p) AND NOT isSent(p)
+    FILTERGROUP diff FILTER 'Несоответствие'  needCreateNewRequest(d) 'F9'
+;
+DESIGN barcodeRequests {
+    actionProcess {
+        MOVE PROPERTY (createNewRequest(p));
+    }
+}
+
+overIdBarcode 'Штрихкод'(Item i) = OVERRIDE idBarcode(i),
+    'В заявке на EAN' IF [ GROUP SUM 1 IF NOT(isClosed(BarcodeRequestDetail d)) BY item(d)](i);
+
+EXTEND FORM item
+    PROPERTIES(i) overIdBarcode ON CHANGE changeBarcode(i) EVENTID 'SCANNER'
+;
+
+DESIGN item {
+    itemHeader {
+        MOVE PROPERTY (overIdBarcode(i));
+        REMOVE PROPERTY (idBarcode(i));
+    }
+}
+
+EXTEND FORM items
+    PROPERTIES(i) READONLY overIdBarcode AFTER idBarcode(i)
+;
+
+DESIGN items {
+    PROPERTY (idBarcode(i)) {
+        hide = TRUE;
+    }
+}
+
+dateTimeBarcode 'Дата/время получения ЕАН' (Item i) = GROUP LAST dateTimeReceived(barcodeRequest(BarcodeRequestDetail d)) ORDER dateTime(d), d BY item(d);
+
+EXTEND FORM items PROPERTIES dateTimeBarcode(i);

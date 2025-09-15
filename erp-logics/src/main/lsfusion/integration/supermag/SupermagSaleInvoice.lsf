@@ -1,0 +1,521 @@
+MODULE SupermagSaleInvoice;
+
+REQUIRE SupermagSettings, SupermagExportForms, SaleInvoice, SaleShipment, SaleInvoiceContract, Utils, PricingSale, PriceListLedger, SaleManufacturingPrice, 
+        SaleInvoiceConsignmentBy, PurchaseShipment;
+
+NAMESPACE Sale;
+
+@settingOperationSupermag(Sale);
+
+// чтобы не затирались при обмене данные указанные в Супермаге
+causeType = DATA STRING[10] (UserInvoiceDetail);
+causeId = DATA STRING (UserInvoiceDetail);
+causeSpecItem = DATA INTEGER (UserInvoiceDetail);
+causeSM (UserInvoiceDetail det) = CONCAT '~',causeType(det), causeId(det), causeSpecItem(det);  
+
+EXTEND FORM Sale.userInvoice
+    PROPERTIES (d)  causeSM 
+;
+
+overApplySaleInvoice 'Экспорт в Супермаг' ABSTRACT LIST (Sale.Invoice);
+
+EXTEND FORM Sale.invoices
+    PROPERTIES (i) overApplySaleInvoice TOOLBAR 
+    PROPERTIES (i) id SHOWIF showIDs()
+;
+DESIGN Sale.invoices {
+    actionContainer{
+        NEW mag { caption = 'Супермаг'; MOVE PROPERTY (overApplySaleInvoice(i)); }        
+    }
+}
+
+userInvoiceApply 'Сохранить ' (UserInvoice doc) {
+    apply();
+    IF NOT canceled() THEN {
+        IF series(doc) THEN { number(doc) <- seriesNumber(doc); series(doc) <- NULL;} 
+        id(doc) <- CONCAT '', STRING[10](getWord(docTypeSupermag(operation(doc)),';',1)), seriesNumber(doc);   
+        dataIndex(InvoiceDetail docd) <- index(docd) WHERE invoice(docd) = doc; 
+        id(InvoiceDetail docd) <- (CONCAT '~',id(doc),index(docd)) WHERE invoice(docd) = doc;      
+        APPLY;
+        overApplySaleInvoice(doc);
+    }    
+}
+
+EXTEND FORM userInvoice  PROPERTIES userInvoiceApply(i) TOOLBAR;
+
+DESIGN userInvoice {
+    TOOLBARRIGHT {
+        MOVE PROPERTY (userInvoiceApply(i)) BEFORE PROPERTY (formClose()) { imagePath = 'apply.png';} 
+        PROPERTY (formOk()) { hide = TRUE; }
+        PROPERTY (formApply()) { hide = TRUE; }
+    }
+}
+
+//-- предполагаем, что дата оплаты для накладной только одна
+lastInvoiceContractLedger 'Дата оплаты' = GROUP LAST Sale.InvoiceContractLedger l ORDER date(l),l BY inContractLedger(l);// MATERIALIZED;
+lastPaymentPeriod = GROUP MAX PaymentPeriod p BY paymentCondition(p);                            
+
+@settingIntegration(Sale.Invoice, Sale.InvoiceDetail);
+
+dateTimeChange[StockDocumentLedger](InvoiceShipment doc) += dateTimeChange(invoice(doc));
+bornin[StockDocumentLedger](InvoiceShipment doc) += bornin(invoice(doc));
+
+overInvoiceDocSum = ABSTRACT NUMERIC[18,4] (Invoice);
+
+overExportSaleInvoiceWO ABSTRACT LIST(Invoice, DocMain);
+
+exportSaleInvoiceWO 'Экспорт в супермаг' (Invoice doc) {
+    inc(DocMain d) <- NULL;
+    IF docTypeSupermag(operation(doc)) AND opcodeSupermag(operation(doc)) THEN {        
+        LOCAL NESTED dt = DATETIME();
+        NEW expMain = DocMain {
+                inc(expMain) <- TRUE;          
+                doctype(expMain) <- STRING[10] (getWord(docTypeSupermag(operation(doc)),';',1));
+                id(doc) <- CONCAT '', doctype(expMain), seriesNumber(doc);               
+                id(expMain) <- id(doc); 
+                docid(expMain) <- seriesNumber(doc);            
+                bornin(expMain) <- OVERRIDE bornin(doc), baseIDSupermag();
+                opcode(expMain) <- STRING[10] (getWord(opcodeSupermag(operation(doc)),';',1));
+                userop(expMain) <- STRING[10] (getWord(useropSupermag(operation(doc)),';',1));
+                creatdate(expMain) <- shipmentDateTime(doc);                
+                docstate(expMain) <- CASE WHEN isPosted(doc) THEN 3 
+                                      WHEN createShipment(doc) THEN 2 
+                                      WHEN isClosed(doc) THEN 0 ELSE 1;
+                lastStatusSupermag(doc) <- OVERRIDE lastStatusSupermag(doc), docstate(expMain); 
+                invoiceDocCreate(expMain) <- dateTime(doc);
+                invoiceDocSum(expMain) <- OVERRIDE overInvoiceDocSum(doc), sumInvoiceConsignmentDetail(doc);
+                invoiceDocNumber(expMain) <- CONCAT ' ', invoiceNumber(doc), invoiceSeries(doc); //OVERRIDE  (CONCAT ' ', invoiceNumber(doc), invoiceSeries(doc)), seriesNumber(doc);      
+                priceRoundMode(expMain) <- 4 IF doc IS Invoice;                                                
+                createFinobligation(expMain)  <- createFinobligation(operation(doc));                               
+                clientIndex(expMain) <- id(customer(doc));
+                locationFrom(expMain) <- id(supplierStock(doc));
+                ourselfclient(expMain) <- id(legalEntity(supplierStock(doc)));                                              
+                FOR invoice(InvoiceDetail docd) = doc DO {
+                    NEW expDet = DocDetail {
+                        dataIndex(docd) <- index(docd); 
+                        id(docd) <- (CONCAT '~',id(doc),index(docd));
+                        index(expDet) <- index(docd);
+                        docMain(expDet) <- expMain;
+                        id(expDet) <- (CONCAT '~',id(expMain),index(expDet));
+                        skuId(expDet) <- id(sku(docd));                                                                           
+                        quantity(expDet) <- OVERRIDE quantity(docd), 0; //quantity(docd);
+                        blankquantity(expDet) <- OVERRIDE quantityOrder(docd), quantity(docd), 0;
+                        priceWithTax(expDet) <- invoicePrice(docd);
+                        valueTax(expDet) <- valueVAT(docd);
+                        priceNoTax(expDet) <- price(docd);
+                        priceCurr(expDet) <- round(priceWithTax(expDet)/curRate(expMain),4);
+                        sumWithTax(expDet) <- OVERRIDE abs(invoiceSum(docd)), 0;
+                        sumNoTax(expDet) <- OVERRIDE abs(sum(docd)), 0;
+                        sumTax(expDet) <- OVERRIDE VATSum(docd), 0;
+                        sumCurr(expDet) <- round(sumWithTax(expDet)/curRate(expMain),4);
+                        priceManufacturer(expDet) <- IF manufacturingPrice(docd) >= 0.0001 THEN manufacturingPrice(docd) ELSE priceNoTax(expDet);
+                        priceRetail(expDet) <- (OVERRIDE retailPrice(docd), 0);                    
+                        extracharge(expDet) <-OVERRIDE NUMERIC[10,2](wholesaleMarkup(docd)), 0;
+                        expiryDate(expDet) <- expiryDate(docd);                         
+                        causeType(expDet) <- STRING[10] (getWord(docTypeSupermag(operation(shipmentDetail(batch(docd)))),';',1)) IF shipmentDetail(batch(docd));                                          
+                        causeId(expDet) <- STRING[20] (seriesNumber(shipmentDetail(batch(docd)))) IF shipmentDetail(batch(docd));                                          
+                        causeSpecItem(expDet) <- STRING[10] (index(shipmentDetail(batch(docd)))) IF shipmentDetail(batch(docd));                                          
+                    }
+                    
+                }           
+                sumWithTax(expMain) <- GROUP SUM abs(sumWithTax(DocDetail expDet)) IF docMain(expDet) = expMain;                
+                sumCurr(expMain) <- GROUP SUM sumCurr(DocDetail expDet) IF docMain(expDet) = expMain; 
+                countSpec(expMain) <- GROUP SUM 1 IF docMain(DocDetail expDet) = expMain;
+                
+                FOR include(Order o, doc) DO NEW b = DocBase {
+                    basisDoc(expMain, b) <- TRUE;
+                    docid(b) <- seriesNumber(o);
+                    doctype(b) <- 'OR';
+                }
+                
+                FOR ContractSku c = contractSku(doc) DO NEW b = DocBase {
+                    basisDoc(expMain, b) <- TRUE;
+                    docid(b) <- seriesNumber(c);
+                    doctype(b) <- 'CO';
+                }                                
+                
+         //       acceptsum(expMain)  <- creditInvoiceSumInvoiceDetail(doc);
+                basesum(expMain) <- invoiceSumInvoiceDetail(doc);
+                calcenddate(expMain) <- OVERRIDE dateTime(lastInvoiceContractLedger(doc)), shipmentDateTime(doc);
+                paymentdelay(expMain) <- countDays(lastPaymentPeriod(paymentCondition(doc)));
+                finagent(expMain) <- id(supplier(doc)); 
+                iscalendardelay(expMain) <- IF bankingDays(paymentCondition(doc)) THEN '0' ELSE '1'; 
+
+                overExportSaleInvoiceWO(doc, expMain);
+                
+                FOR docprops(doc, STRING prop) DO NEW p = DocProp {
+                                                           docMain(p) <- expMain;
+                                                           paramname(p) <- STRING[50](prop);
+                                                           paramvalue(p) <- STRING[100](docprops(doc, prop)); 
+                }
+                    
+                IF countSpec(expMain) > 0 THEN {
+                    dt () <- currentDateTime();        
+                    TRY EXPORT exportWO XML TO System.exportFile;
+                    CATCH logToFile('supermag', CONCAT '\n', 'Расходная накладная', 'file://' + exportDirectorySupermag() + '/' + 'WO_' +STRING[30](LONG(doc))+'_'+(OVERRIDE seriesNumber(doc), '')+'_'+ formulaDateT(dt()) + ' ParseMessage error:', messageCaughtException(), javaStackTraceCaughtException(), lsfStackTraceCaughtException());
+                    TRY {
+                            WRITE System.exportFile() TO 'file://' + exportDirectorySupermag() + '/' + doctype(expMain) +'_' +STRING[30](LONG(doc))+'_'+(OVERRIDE id(expMain), '')+'_'+ formulaDateT(dt());
+                            WRITE System.exportFile() TO 'file://' + exportDirectorySupermag() + '/COPY/' + doctype(expMain) +'_' +STRING[30](LONG(doc))+'_'+(OVERRIDE id(expMain), '')+'_'+ formulaDateT(dt());
+                        }
+                    CATCH logToFile('supermag', CONCAT '\n', 'Расходная накладная', 'file://' + exportDirectorySupermag() + '/' + doctype(expMain) +'_' + STRING[30](LONG(doc)) + '_' + (OVERRIDE seriesNumber(doc), '') + '_' + formulaDateT(dt()) + ' ParseMessage error:', messageCaughtException(), javaStackTraceCaughtException(), lsfStackTraceCaughtException());
+                    
+//                    dt () <- currentDateTime();        
+//                    TRY EXPORT exportFI XML TO System.exportFile;
+//                    CATCH logToFile('supermag', CONCAT '\n', 'Финансовое обязательство', 'file://' + exportDirectorySupermag() + '/' + 'FI_' +STRING[30](LONG(doc))+'_'+(OVERRIDE seriesNumber(doc), '')+'_'+ formulaDateT(dt()) + ' ParseMessage error:', messageCaughtException(), javaStackTraceCaughtException(), lsfStackTraceCaughtException());
+//                    TRY {
+//                            WRITE System.exportFile() TO 'file://' + exportDirectorySupermag() + '/' + 'FI_' +STRING[30](LONG(doc))+'_'+(OVERRIDE id(expMain), '')+'_'+ formulaDateT(dt());
+//                            WRITE System.exportFile() TO 'file://' + exportDirectorySupermag() + '/COPY/' + 'FI_' +STRING[30](LONG(doc))+'_'+(OVERRIDE id(expMain), '')+'_'+ formulaDateT(dt());
+//                        }
+//                    CATCH logToFile('supermag', CONCAT '\n', 'Финансовое обязательство', 'file://' + exportDirectorySupermag() + '/' + 'FI_' + STRING[30](LONG(doc)) + '_' + (OVERRIDE seriesNumber(doc), '') + '_' + formulaDateT(dt()) + ' ParseMessage error:', messageCaughtException(), javaStackTraceCaughtException(), lsfStackTraceCaughtException());
+                }                
+                inc(expMain) <- NULL;
+        }         
+    }       
+    APPLY;
+}
+
+overApplySaleInvoice (Sale.UserInvoice doc) + {
+    IF (getWord(docTypeSupermag(operation(doc)),';',1)) = 'WO' AND (inExport(supplierStock(doc)) OR inExport(customerStock(doc))) AND (isPosted(doc) OR createShipment(doc)) THEN exportSaleInvoiceWO(doc);
+}
+
+//-------------------------------------------------------------------------------------------------------------------импорт
+overImportSaleInvoice ABSTRACT LIST ();
+overImportSaleInvoice2 ABSTRACT LIST ();
+
+importSaleInvoiceWO 'Импорт накладные (продажа)' () {
+      
+    imported (Sale.Invoice i) <- NULL;         
+    imported (Sale.InvoiceDetail d) <- NULL;            
+    
+    filterSql() <- 'NOT d.DOCTYPE = \'IW\' AND b.DocType(+)= d.DocType AND b.id(+) = doid AND d.locationfrom IN ('+ stocksImport() + ')  AND d.CreateDat >= TO_DATE(\'' + toDateISO(dateFromImportDocument()) + '\',\'YYYY-MM-DD\') AND ( ';
+    LOCAL filterDoc = STRING ();
+    LOCAL operDoc = STRING ();
+    filterDoc() <-'';
+    FOR Operation op IF op IS Operation AND getWord(docTypeSupermag(op),';',1) DO {
+       operDoc() <- CONCAT ' AND ', ('d.DOCTYPE = \'' + getWord(docTypeSupermag(op),';',1) + '\''), ('d.OPCODE = ' + getWord(opcodeSupermag(op),';',1)), ('d.USEROP = ' + getWord(useropSupermag(op),';',1)) ; 
+       filterDoc() <- CONCAT ' OR ',filterDoc(), '(' + operDoc() + ')';
+    }
+          
+    filterDoc() <- substrFrom(filterDoc(),4);
+    filterSql() <- CONCAT '', filterSql(), filterDoc(),')'; 
+    
+    IF length(numberImportDocument()) > 0 THEN filterSql() <- 'd.DocType = \'WO\' AND b.DocType(+)= d.DocType AND b.id(+) = d.id AND d.id = \'' + numberImportDocument() + '\''; 
+       
+    sqlString() <- 'Select d.ID, d.doctype, d.opcode, d.userop, UTL_RAW.CAST_TO_VARCHAR2(UTL_ENCODE.BASE64_ENCODE(d.bornin)), d.createdat, d.docstate, d.clientindex, d.locationfrom, d.Commentary from Supermag.SMDocuments d, Supermag.SMWayBillsOut b where ' + filterSql();    
+
+    IF enableLogImport() THEN logToFile('supermag', CONCAT '\n', 'Импорт накладные (продажа)', sqlString());
+    
+    EXTERNAL SQL connectionString() EXEC sqlString() TO SupermagSettings.file;
+           
+    IMPORT TABLE FROM SupermagSettings.file() TO docNumber, docType, operCode, userOp, bornIn, docDate, docState, clientIndex, locationFrom, comment;
+    
+    idDoc(INTEGER i) <- STRING[50](CONCAT '', STRING(docType(i)), STRING(docNumber(i)));
+    currentVersion (INTEGER i) <-  (CONCAT '~', STRING(idDoc(i)), STRING(operCode(i)), STRING(userOp(i)), STRING(bornIn(i)), STRING(docDate(i)), STRING(docState(i)), STRING(clientIndex(i)), STRING(locationFrom(i)), STRING(comment(i)), STRING(suppldocNumber(i)) ) IF idDoc(i);                 
+    codeOperation (INTEGER i) <- CONCAT '~', STRING(docType(i)), STRING(operCode(i)), STRING(userOp(i)) IF idDoc(i);
+    
+    FOR [GROUP SUM 1 BY idDoc(INTEGER i) IF Sale.operation1Supermag(codeOperation(i)) AND NOT docState(i) = 1](STRING[50] newId) AND NOT userInvoice(newId) DO NEW o = UserInvoice {
+        id(o) <- newId;
+    }
+
+    IF length(numberImportDocument()) > 0 THEN { //для отладки
+        MESSAGE idDoc(0);
+        MESSAGE currentVersion(0);
+        MESSAGE name(Sale.operation1Supermag(codeOperation(0)));
+    }
+      
+    FOR Sale.UserInvoice doc == Sale.userInvoice(idDoc(INTEGER i)) AND Sale.operation1Supermag(codeOperation(i)) AND NOT currentVersion(i) = Sale.lastVersion[Invoice](doc) DO {       
+        number[Document](doc) <- STRING[48](docNumber(i));
+        bornin(doc) <- bornIn(i);
+        operation(doc) <- Sale.operation1Supermag(codeOperation(i));
+        isPosted(doc) <- docState(i) == 3;
+ //       createShipment(doc) <- docState(i) == 2 OR docState(i) == 3; 
+        isClosed(doc) <- docState(i) == 0;
+        lastStatusSupermag[UserInvoice](doc) <- docState(i);
+        supplier(doc) <- legalEntity(stock(ISTRING[100] (locationFrom(i))));
+        supplierStock(doc) <- stock(ISTRING[100] (locationFrom(i)));
+        customer(doc) <- legalEntity(STRING(clientIndex(i)));
+        customerStock(doc) <- stock(ISTRING[100] (clientIndex(i)));
+        date(doc) <- DATE (docDate(i));  
+        time(doc) <- OVERRIDE time(doc), 09:00;
+        imported(doc) <- TRUE;
+        lastVersion[Invoice](doc) <- currentVersion(i);
+    }  
+    
+    overImportSaleInvoice();
+    
+    //импорт оснований для накладных
+    sqlString() <- 'Select d.ID, d.doctype, bs.baseId, bs.baseDoctype from Supermag.SMDocuments d, Supermag.SMWayBillsOut b, Supermag.SMCommonBases bs where ' + filterSql() + ' AND bs.id(+)=d.id AND bs.doctype(+)=d.doctype';    
+
+    IF enableLogImport() THEN logToFile('supermag', CONCAT '\n', 'Импорт накладные (продажа)', sqlString());
+    
+    EXTERNAL SQL connectionString() EXEC sqlString() TO SupermagSettings.file;
+    
+    IMPORT TABLE FROM SupermagSettings.file() TO docNumber, docType, baseNumber, baseDoctype ;
+
+    idDoc(INTEGER i) <- STRING[50](CONCAT '', STRING(docType(i)), STRING(docNumber(i)));
+    idBase(INTEGER i) <- STRING[50](CONCAT '', STRING(baseDoctype(i)), STRING(baseNumber(i)));
+    
+    IF length(numberImportDocument()) > 0 THEN { //для отладки
+        MESSAGE idDoc(0) +  ' ' + idBase(0);
+    }
+
+    FOR Sale.UserInvoice doc == Sale.userInvoice(idDoc(INTEGER i)) AND userContractSku(idBase(i)) DO {    
+        contractSku(doc) <- userContractSku(idBase(i));        
+    }        
+        
+    overImportSaleInvoice2();
+
+    //импорт спецификаций
+    sqlString() <- 'SELECT d.ID, d.DOCTYPE, d.LOCATIONFROM, ds.SPECITEM, ds.ARTICLE, ds.QUANTITY, ds.ITEMPRICE, ds.ITEMPRICENOTAX, ds.TOTALPRICE, ds.TOTALPRICENOTAX, dt.TAXRATE, dt.TAXSUM, dby.MANUFACTURERSPRICE, dby.RETAILPRICE FROM Supermag.SMDocuments d, Supermag.SMWayBillsOut b, Supermag.SMSpec ds, Supermag.SMSPECTAX dt, Supermag.SMSPECBY dby WHERE ds.DocType = d.DOCTYPE AND ds.DOCID = d.id AND dt.DocType = d.DOCTYPE AND dt.DOCID = d.id  AND ds.SPECITEM = dt.SPECITEM AND dby.DocId(+) = ds.DocId AND dby.DocType(+) = \'WO\' AND dby.SPECITEM(+) = ds.SPECITEM AND ' + filterSql() + ' ORDER BY ds.doctype, ds.docid, ds.specitem';    
+
+    IF enableLogImport() THEN logToFile('supermag', CONCAT '\n', 'Импорт накладные (продажа)', sqlString());
+    
+    EXTERNAL SQL connectionString() EXEC sqlString() TO SupermagSettings.file;
+
+    IMPORT TABLE FROM SupermagSettings.file() TO docNumber, docType, locationTo, specItem, idItem, quantity, itemPrice, itemPriceNoTax, totalPrice, totalPriceNoTax, taxRate, taxSum, priceManufacturer, retailPrice;
+    
+    idDoc(INTEGER i) <- STRING[50](CONCAT '', docType(i), docNumber(i)) WHERE docNumber(i) AND docType(i);
+    idDet(INTEGER i) <- STRING[50](CONCAT '~', idDoc(i), specItem(i)) WHERE idDoc(i) AND specItem(i);
+    currentVersion (INTEGER i) <- ( CONCAT '~', STRING(idDoc(i)), STRING(specItem(i)), STRING(idItem(i)), STRING(quantity(i)), 
+                                                STRING(itemPrice(i)), STRING(itemPriceNoTax(i)), STRING(totalPrice(i)), STRING(totalPriceNoTax(i)),  
+                                                STRING(taxSum(i)), STRING(taxRate(i)), STRING(priceManufacturer(i)), STRING(retailPrice(i)) ) IF idDet(i);                  
+
+    IF length(numberImportDocument()) > 0 THEN { //для отладки
+        MESSAGE idDet(0);
+        MESSAGE currentVersion(0);        
+    }
+
+    FOR Sale.userInvoice(idDoc(INTEGER i)) AND NOT Sale.userInvoiceDetail(idDet(i)) DO NEW d = Sale.UserInvoiceDetail {
+        id(d) <- idDet(i);
+        Sale.userInvoice(d) <- Sale.userInvoice(idDoc(i));
+    }
+
+    FOR Sale.UserInvoiceDetail det = Sale.userInvoiceDetail(idDet(INTEGER i)) AND NOT currentVersion(i) = Sale.lastVersion[InvoiceDetail](det) DO {
+        sku(det) <- item(idItem(i));
+        quantity(det) <- quantity(i);
+        invoicePrice(det) <- NUMERIC[16,4](itemPrice(i));
+        price(det) <- NUMERIC[16,4](itemPriceNoTax(i));
+        invoiceSum(det) <- NUMERIC[16,4](totalPrice(i));
+        sum(det) <- NUMERIC[16,4](totalPriceNoTax(i));
+        VATSum(det) <- taxSum(i);
+        VAT(det) <- OVERRIDE valueCurrentVAT(countrySupplierStock(det), taxRate(i)), VAT(sku(det));
+        valueVAT(det) <- taxRate(i);
+        dataIndex(det) <- specItem(i);
+     //   priceListType(det) <- priceListType(stock(ISTRING[100] (locationTo(i))));
+        retailVAT(det) <- VAT(sku(det));
+        valueRetailVAT(det) <- OVERRIDE valueRetailVAT(det), calcSetValueRetailVAT(det);         
+        retailPrice(det) <- OVERRIDE retailPrice(i), retailPrice(det), retailPricingPriceA(sku(det), stock(ISTRING[100] (locationTo(i))), currentDateTime());
+        shipmentPrice(det) <- retailPrice(det);
+        manufacturingPrice(det) <- priceManufacturer(i); 
+        //supplierPrice(det) 
+        imported(det) <- TRUE;
+        lastVersion[InvoiceDetail](det) <- currentVersion(i);
+   }
+   
+    APPLY;           
+}
+
+EXTEND FORM integrationData PROPERTIES importSaleInvoiceWO();
+
+overImportSaleInvoiceStatus ABSTRACT LIST ();
+
+importSaleInvoiceStatus 'Импорт накладные (закупка)' (STRING indexDoc) {
+               
+    filterSql() <- 'd.DocType = \'' + getWord(indexDoc,'~',1) + '\' AND d.id = \'' + getWord(indexDoc,'~',2) + '\''; 
+    
+    sqlString() <- 'Select d.ID, d.doctype, d.opcode, d.userop, UTL_RAW.CAST_TO_VARCHAR2(UTL_ENCODE.BASE64_ENCODE(d.bornin)), d.docstate from Supermag.SMDocuments d WHERE ' + filterSql();    
+    
+    IF enableLogImport() THEN logToFile('supermag', CONCAT '\n', 'Импорт накладные (продажи)', sqlString());
+    
+    TRY
+    EXTERNAL SQL connectionString() EXEC sqlString() TO SupermagSettings.file;
+    CATCH MESSAGE sqlString();
+       
+    IMPORT TABLE FROM SupermagSettings.file() TO docNumber, docType, operCode, userOp, bornIn, docState;
+    
+    idDoc(INTEGER i) <- STRING[50](CONCAT '', STRING(docType(i)), STRING(docNumber(i)));
+    codeOperation (INTEGER i) <- CONCAT '~', STRING(docType(i)), STRING(operCode(i)), STRING(userOp(i)) IF idDoc(i);
+
+    FOR Sale.UserInvoice doc == Sale.userInvoice(idDoc(INTEGER i)) DO {       
+        CASE WHEN docState(0) = 0 THEN {
+            isPosted(doc) <- NULL;
+            isClosed(doc) <- TRUE;                
+        }
+        WHEN docState(0) = 1 THEN {
+            isPosted(doc) <- NULL;
+            isClosed(doc) <- NULL;                        
+        } 
+        WHEN docState(0) = 2 THEN {
+            isPosted(doc) <- NULL;
+            isClosed(doc) <- NULL;;                
+        } 
+        WHEN docState(0) = 3 THEN {
+            isPosted(doc) <- TRUE;
+//            isClosed(doc) <- TRUE;        
+        } 
+    }      
+            
+    overImportSaleInvoiceStatus();
+    
+    APPLY;
+}
+
+importSaleInvoiceFull 'Импорт накладные (закупка)' (STRING indexDoc) {
+
+    imported (Sale.Invoice i) <- NULL;         
+    imported (Sale.InvoiceDetail d) <- NULL;            
+
+    filterSql() <- 'd.DocType = \'' + getWord(indexDoc,'~',1) + '\' AND b.DocType(+)= d.DocType AND b.id(+) = d.id AND d.id = \'' + getWord(indexDoc,'~',2) + '\''; 
+    
+    sqlString() <- 'Select d.ID, d.doctype, d.opcode, d.userop, UTL_RAW.CAST_TO_VARCHAR2(UTL_ENCODE.BASE64_ENCODE(d.bornin)), d.createdat, d.docstate, d.clientindex, d.locationfrom, d.Commentary from Supermag.SMDocuments d, Supermag.SMWayBillsOut b where ' + filterSql();    
+
+    IF enableLogImport() THEN logToFile('supermag', CONCAT '\n', 'Импорт накладные (закупка)', sqlString());
+    
+    EXTERNAL SQL connectionString() EXEC sqlString() TO SupermagSettings.file;
+       
+    IMPORT TABLE FROM SupermagSettings.file() TO docNumber, docType, operCode, userOp, bornIn, docDate, docState, clientIndex, locationFrom, comment;
+    
+    idDoc(INTEGER i) <- STRING[50](CONCAT '', STRING(docType(i)), STRING(docNumber(i)));
+    codeOperation (INTEGER i) <- CONCAT '~', STRING(docType(i)), STRING(operCode(i)), STRING(userOp(i)) IF idDoc(i);
+           
+    IF NOT userInvoice(idDoc(0)) AND NOT docState(0) = 1 THEN NEW o = UserInvoice {  id(o) <- idDoc(0); }
+              
+    FOR Sale.UserInvoice doc == Sale.userInvoice(idDoc(INTEGER i)) DO {       
+        number[Document](doc) <- STRING[48](docNumber(i));
+        bornin(doc) <- bornIn(i);
+        operation(doc) <- Sale.operation1Supermag(codeOperation(i));
+        supplier(doc) <- legalEntity(stock(ISTRING[100] (locationFrom(i))));
+        supplierStock(doc) <- stock(ISTRING[100] (locationFrom(i)));
+        customer(doc) <- legalEntity(STRING(clientIndex(i)));
+        customerStock(doc) <- stock(ISTRING[100] (clientIndex(i)));
+        date(doc) <- DATE (docDate(i));  
+        time(doc) <- OVERRIDE time(doc), 09:00;
+        imported(doc) <- TRUE;
+    }  
+    
+    FOR Sale.UserInvoice doc == Sale.userInvoice(idDoc(INTEGER i)) DO {       
+        CASE WHEN docState(0) = 0 THEN {
+            isPosted(doc) <- NULL;
+            isClosed(doc) <- TRUE;                
+        }
+        WHEN docState(0) = 1 THEN {
+            isPosted(doc) <- NULL;
+            isClosed(doc) <- NULL;                        
+        } 
+        WHEN docState(0) = 2 THEN {
+            isPosted(doc) <- IF (docType(0) = 'FA' OR docType(0) = 'LA') THEN TRUE ELSE NULL;
+            isClosed(doc) <- NULL;;                
+        } 
+        WHEN docState(0) = 3 THEN {
+            isPosted(doc) <- TRUE;
+//            isClosed(doc) <- TRUE;        
+        } 
+    }      
+
+    LOCAL propDocType = ISTRING[50] (INTEGER);
+    LOCAL propDocNumber = ISTRING[50] (INTEGER);
+    LOCAL propIdDoc = ISTRING[50] (INTEGER);
+
+    sqlString() <- 'SELECT DOCID, DOCTYPE, PARAMNAME, PARAMVALUE FROM Supermag.SMDOCPROPS WHERE DOCTYPE = \'' + getWord(indexDoc,'~',1) + '\' AND DOCID = \'' + getWord(indexDoc,'~',2) + '\'';    
+
+    EXTERNAL SQL connectionString() EXEC sqlString() TO SupermagSettings.file;
+    
+    IMPORT TABLE FROM SupermagSettings.file() TO propDocNumber, propDocType, property, value;
+
+    propIdDoc(INTEGER i) <- STRING[50](CONCAT '', STRING(propDocType(i)), STRING(propDocNumber(i)));
+        
+    FOR UserInvoice doc == userInvoice(propIdDoc(INTEGER i)) AND property(i) DO {
+        docprops(doc, property(i)) <- value(i);
+    }         
+    
+    overImportSaleInvoice();
+
+    //импорт заказов-оснований и договоров для накладных. импорт всех оснований через overImportPurchaseInvoice()
+    sqlString() <- 'Select d.ID, d.doctype, d.opcode, d.userop, bs.baseId, bs.baseDoctype from Supermag.SMDocuments d, Supermag.SMWayBillsOut b, Supermag.SMCommonBases bs where ' + filterSql() + ' AND bs.id(+)=d.id AND bs.doctype(+)=d.doctype';    
+
+    IF enableLogImport() THEN logToFile('supermag', CONCAT '\n', 'Импорт накладные (продажа)', sqlString());
+
+    EXTERNAL SQL connectionString() EXEC sqlString() TO SupermagSettings.file;
+
+    IMPORT TABLE FROM SupermagSettings.file() TO docNumber, docType, operCode, userOp, baseNumber, baseDoctype ;
+
+    idDoc(INTEGER i) <- STRING[50](CONCAT '', STRING(docType(i)), STRING(docNumber(i)));
+    idBase(INTEGER i) <- STRING[50](CONCAT '', STRING(baseDoctype(i)), STRING(baseNumber(i)));
+
+    FOR Sale.UserInvoice doc == Sale.userInvoice(idDoc(INTEGER i)) AND userContractSku(idBase(i)) DO {    
+        contractSku(doc) <- userContractSku(idBase(i));        
+    }    
+
+    FOR Sale.UserInvoice doc == Sale.userInvoice(idDoc(INTEGER i)) AND userOrder(idBase(i)) AND baseDoctype(i) = 'OR' DO {
+        include(Order orS, doc) <- NULL;    
+        include(Order orS, doc) <- TRUE WHERE orS = userOrder(idBase(i));
+    }        
+
+//    overImportSaleInvoice2();
+
+    //импорт спецификаций
+    sqlString() <- 'SELECT d.ID, d.DOCTYPE, d.LOCATIONFROM, ds.SPECITEM, ds.ARTICLE, ds.QUANTITY, ds.ITEMPRICE, ds.ITEMPRICENOTAX, ds.TOTALPRICE, ds.TOTALPRICENOTAX, dt.TAXRATE, dt.TAXSUM, dby.MANUFACTURERSPRICE, dby.RETAILPRICE, dmis.QUANTBYDOC ' + 
+    'FROM Supermag.SMDocuments d, Supermag.SMWayBillsOut b, Supermag.SMSpec ds, Supermag.SMSPECTAX dt, Supermag.SMSPECBY dby, Supermag.SLSPECQMISMATCH dmis ' + 
+    'WHERE ds.DocType = d.DocType AND ds.DocId = d.id AND ' + 
+    'dt.DocType(+) = ds.DocType AND dt.DocId(+) = ds.docid AND dt.SPECITEM(+) = ds.SPECITEM AND ' + 
+    'dby.DocType(+) = ds.DocType AND dby.DocId(+) = ds.docid AND dby.SPECITEM(+) = ds.SPECITEM AND ' + 
+    'dmis.DocType(+) = ds.DocType AND dmis.DocId(+) = ds.docid AND dmis.SPECITEM(+) = ds.SPECITEM AND ' + 
+    filterSql()+' ORDER BY ds.doctype, ds.docid, ds.specitem';    
+
+    IF enableLogImport() THEN logToFile('supermag', CONCAT '\n', 'Импорт накладные (продажа)', sqlString());
+
+    EXTERNAL SQL connectionString() EXEC sqlString() TO SupermagSettings.file;
+
+    IMPORT TABLE FROM SupermagSettings.file() TO docNumber, docType, locationFrom, specItem, idItem, quantity, itemPrice, itemPriceNoTax, totalPrice, totalPriceNoTax, taxRate, taxSum, priceManufacturer, retailPrice, blankquantity;
+
+    idDoc(INTEGER i) <- STRING[50](CONCAT '', docType(i), docNumber(i)) WHERE docNumber(i) AND docType(i);
+    idDet(INTEGER i) <- STRING[50](CONCAT '~', idDoc(i), specItem(i)) WHERE idDoc(i) AND specItem(i);
+
+    FOR Sale.userInvoice(idDoc(INTEGER i)) AND NOT Sale.userInvoiceDetail(idDet(i)) DO NEW det = Sale.UserInvoiceDetail {
+        Sale.userInvoice(det) <- Sale.userInvoice(idDoc(i));
+        id(det) <- idDet(i);
+    }
+
+    FOR Sale.UserInvoiceDetail det = Sale.userInvoiceDetail(idDet(INTEGER i)) DO {
+        sku(det) <- item(idItem(i));
+        quantity(det) <- quantity(i);
+        invoicePrice(det) <- NUMERIC[16,4](itemPrice(i));
+        price(det) <- NUMERIC[16,4](itemPriceNoTax(i));
+        invoiceSum(det) <- NUMERIC[16,4](totalPrice(i));
+        sum(det) <- NUMERIC[16,4](totalPriceNoTax(i));
+//        VATSum(det) <- taxSum(i);
+        VAT(det) <- OVERRIDE valueCurrentVAT(countrySupplierStock(det), taxRate(i)), VAT(sku(det));
+//        valueVAT(det) <- taxRate(i);
+        dataIndex(det) <- specItem(i);
+ //       retailVAT(det) <- VAT(sku(det));
+ //       valueRetailVAT(det) <- OVERRIDE valueRetailVAT(det), calcSetValueRetailVAT(det);         
+        retailPrice(det) <- OVERRIDE retailPrice(i), retailPrice(det), retailPricingPriceA(sku(det), stock(ISTRING[100] (locationTo(i))), currentDateTime());
+        shipmentPrice(det) <- retailPrice(det);
+        manufacturingPrice(det) <- priceManufacturer(i); 
+        imported(det) <- TRUE;
+    }
+
+    DELETE Sale.UserInvoiceDetail det WHERE det IS UserInvoiceDetail AND imported(userInvoice(det)) AND NOT imported(det);
+
+    executeLocalEvents('Sale.UserInvoice');
+
+    APPLY;               
+}
+
+importSaleInvoices () + {
+    LOCAL indexDoc = STRING ();
+    
+    FOR [GROUP SUM 1 BY indexDoc(INTEGER i) IF operation1Supermag(codeOperation(i)) IS Sale.Operation AND NOT getWord(indexDoc(i),'~',1) = 'IW' AND importOnlyStatus(operation1Supermag(codeOperation(i))) AND userInvoice(idDoc(i))](STRING indexDoc) NOINLINE DO  {           
+        indexDoc() <- indexDoc;     
+        NEWSESSION NESTED (indexDoc){            
+            importSaleInvoiceStatus(indexDoc());
+        } 
+    }
+    
+    FOR [GROUP SUM 1 BY indexDoc(INTEGER i) IF operation1Supermag(codeOperation(i)) IS Sale.Operation AND NOT getWord(indexDoc(i),'~',1) = 'IW' AND NOT (importOnlyStatus(operation1Supermag(codeOperation(i))) AND userInvoice(idDoc(i)))](STRING indexDoc) NOINLINE DO {       
+        indexDoc() <- indexDoc; 
+        NEWSESSION NESTED (indexDoc){
+            importSaleInvoiceFull(indexDoc());
+        } 
+    }
+}

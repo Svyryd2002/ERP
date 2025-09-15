@@ -1,0 +1,242 @@
+MODULE EInvoiceTransit;
+
+REQUIRE EInvoice, ConsignmentEInvoice, SaleEInvoiceLot, CustomsGroupItem, PurchaseEInvoice, LegalEntityCU, PurchaseReturnEInvoice;
+
+NAMESPACE EDI;
+
+invoiceSeries 'Серия бумажной накладной' = DATA STRING[2] (EInvoice);
+invoiceNumber 'Номер бумажной накладной' = DATA STRING[7] (EInvoice);
+
+countryCodeSupplier 'Код страны поставщика' (EInvoice i) = sidOrigin2(country(supplier(i)));
+countrySupplier 'Страна поставщика' (EInvoice i) = name(country(supplier(i)));
+
+countryCodeCustomer 'Код страны покупателя' (EInvoice i) = sidOrigin2(country(customer(i)));
+countryCustomer 'Страна покупателя' (EInvoice i) = name(country(customer(i)));
+overUNPCustomer 'УНП покупателя(транзит)' (EInvoice i) = OVERRIDE UNPForeign(customer(i)), UNP(customer(i));
+
+EXTEND CLASS EInvoiceMessageType {
+    systemmessage_blrspt 'SYSTEMMESSAGE-BLRSPT',
+    blrapn_blrspt 'BLRAPN-BLRSPT',
+    blrspt 'BLRSPT'
+}
+
+EXTEND FORM eInvoices
+    PROPERTIES(e) BACKGROUND background(e) READONLY isTransit AFTER isTN2(e), overUNPCustomer BEFORE nameCustomerStock(e)
+;
+
+beforeCreateEInvoiceTransit ABSTRACT (Consignment);
+skipCreateEInvoiceTransit = DATA LOCAL BOOLEAN ();
+
+createEInvoiceTransit 'Создать сообщение о транзите' (Consignment invoice)  { 
+    IF NOT eInvoice(invoice) THEN NEWSESSION {
+        beforeCreateEInvoiceTransit(invoice);
+        IF NOT skipCreateEInvoiceTransit() THEN {
+            NEW ei = EInvoice {
+                isNewFormat(ei) <- TRUE;
+                Consignment.invoice(ei) <- invoice;
+                numberSupplier(ei) <- number(invoice);
+                dateSupplier(ei) <- dateTime[Invoice.Invoice](invoice);
+                deliveryNoteDate(ei) <- date[Invoice.Invoice](invoice);
+                supplier(ei) <- supplier(invoice);
+                supplierStock(ei) <- supplierStock(invoice);
+                customer(ei) <- customer(invoice);
+                customerStock(ei) <- customerStock(invoice);
+                contractName(ei) <- 'Договор поставки';
+                contractId(ei) <- seriesNumberContractSku[Invoice.Invoice](invoice);
+                contractDate(ei) <- dateFromContractSku[Invoice.Invoice](invoice);
+                currency(ei) <- shortNameCurrency(invoice);
+                isTestDocument(ei) <- isTestEInvoice(invoice);
+                invoiceSeries(ei) <- series[Invoice.Invoice](invoice);
+                invoiceNumber(ei) <- number[Invoice.Invoice](invoice);
+                isTransit(ei) <- TRUE;
+                
+                FOR consignment(ConsignmentDetail detail) == invoice NEW ed = EInvoiceDetail  DO {
+                    eInvoice(ed) <- ei;
+                    invoiceDetail(ed) <- detail;
+                    lineItemSign(ed) <- IF isContainer(sku(detail)) THEN 'CONT' ELSE 'PROD';
+                    lineItemID(ed) <- OVERRIDE GTIN(sku(detail)) IF length(GTIN(sku(detail))) >7, (id(barcode(sku(detail))) IF length(id(barcode(sku(detail)))) > 7);
+                    lineItemSupplierID(ed) <- id(sku(detail));
+                    lineItemName(ed) <- STRING[500](replace(replace(nameSku(detail), '\n', ''), '\r', ''));
+                    quantityDespatched(ed) <- OVERRIDE quantityDespatched(detail), quantity(detail);
+                    valueVAT(ed) <- STRING[7](NUMERIC[6,2](vat(detail)));
+                    lineItemPrice(ed) <- NUMERIC[12,2](price(detail));
+                    lineItemAmount(ed) <- NUMERIC[18,2](OVERRIDE lineItemAmount(detail), dataSumInvoice(detail));
+                    lineItemAmountCharges(ed) <- NUMERIC[18,2](OVERRIDE lineItemAmountCharges(detail), sumVATIaW(detail));
+                    lineItemAmountWithoutCharges(ed) <- NUMERIC[18,2](OVERRIDE lineItemAmount(detail), dataSumInvoice(detail)) (-) NUMERIC[18,2](OVERRIDE lineItemAmountCharges(detail), sumVATIaW(detail));
+                    lineItemQuantityUOM(ed) <- OVERRIDE extraCodeUOM(UOM(sku(detail))), 'PCE';
+                    itemCustomCode(ed) <- codeCustomsGroupDefaultCountry(sku(detail));
+                    deliveryTypePrev(ed) <- (OVERRIDE (IF isTN2(eInvoice(eInvoiceDetail(invoiceDetail(batch(detail))))) THEN 2 ELSE IF eInvoice(eInvoiceDetail(invoiceDetail(batch(detail)))) THEN 1), 
+                                            (IF isTN2(invoice(invoiceDetail(batch(detail)))) THEN 2 ELSE IF invoice(invoiceDetail(batch(detail))) THEN 1),
+                                            3);
+                    deliveryNotePrev(ed) <- OVERRIDE deliveryNoteNumber(eInvoice(eInvoiceDetail(invoiceDetail(batch(detail))))), seriesNumber(invoice(invoiceDetail(batch(detail))));
+                    deliveryNoteDatePrev(ed) <- OVERRIDE DATETIME(deliveryNoteDate(eInvoice(eInvoiceDetail(invoiceDetail(batch(detail)))))), dateTime(invoice(invoiceDetail(batch(detail))));
+                    deliveryNotePrevLineID(ed) <- OVERRIDE numberEInvoiceDetail(invoiceDetail(batch(detail))), index(invoiceDetail(batch(detail)));
+                    quantityDespatchedSPT(ed) <- OVERRIDE despatchUnitQuantityDespatched(detail), NUMERIC[12,5](packQuantity(detail));
+                    lineItemPriceSPT(ed) <- OVERRIDE lineItemPriceSPT(eInvoiceDetail(invoiceDetail(batch(detail)))), NUMERIC[12,2](price(detail));
+                    overCreate(ed,detail);
+                }
+                
+                overCreate(ei,invoice);
+
+                generateNumber(ei);
+            }
+            APPLY;
+        }
+    }
+}
+
+EXTEND FORM Sale.invoices
+    PROPERTIES(i) createEInvoiceTransit SHOWIF (NOT Consignment.eInvoice(i) AND NOT hideCreateEInvoice(i))
+;
+
+DESIGN Sale.invoices {
+    createEI {
+        MOVE PROPERTY(createEInvoiceTransit(i)) AFTER PROPERTY(createEInvoiceTN2(i));
+    }
+}
+
+EXTEND FORM PurchaseReturn.invoices
+    PROPERTIES(i) createEInvoiceTransit SHOWIF (NOT Consignment.eInvoice(i) AND NOT hideCreateEInvoice(i))
+;
+
+DESIGN PurchaseReturn.invoices {
+    createEI {
+        MOVE PROPERTY(createEInvoiceTransit(i)) AFTER PROPERTY(createEInvoiceTN2(i));
+    }
+}
+
+skipSendSupplier(EInvoice e) += isTransit(e);
+
+exportBlrsptDateTime = DATA LOCAL NESTED DATETIME();
+
+hideMessageHeaderBlrspt = DATA LOCAL BOOLEAN ();
+
+FORM exportBlrsptNew FORMEXTID 'BLRSPT'
+    PROPERTIES ATTR ='2.0' IF hideMessageHeaderBlrspt() EXTID 'version'
+    OBJECTS ei = EInvoice PANEL
+
+    OBJECTS eih = EInvoice EXTID 'MessageHeader'
+    FILTERS (eih == ei AND NOT hideMessageHeaderBlrspt()) OR NOT eih IS EInvoice
+    PROPERTIES DRAW eih
+        messageId = resultMilliseconds() EXTID 'MessageID',
+        msgDateTime = toChar(exportBlrsptDateTime(),'YYYYMMDDHH24MISS') EXTID 'MsgDateTime',
+        messageType = 'BLRSPT' EXTID 'MessageType',
+        glnSupplier(eih) EXTID 'MsgSenderID',
+        glnCustomer(eih) EXTID 'MsgReceiverID',
+        userIDCustomerStock(eih) EXTID 'UserID',
+        testIndicator = IF isTestDocument(eih) THEN '1' EXTID 'TestIndicator',
+        formType = formType(eih) EXTID 'FormType'
+
+    OBJECTS ein = EInvoice EXTID 'DeliveryNote'
+    FILTERS ein == ei
+    PROPERTIES DRAW ein
+        deliveryNoteType = '400' EXTID 'DeliveryNoteType',
+        documentID = resultMilliseconds() EXTID 'DocumentID',
+        creationDateTime = toChar(exportBlrsptDateTime(),'YYYYMMDDHH24MISS') EXTID 'CreationDateTime',
+        functionCode = (IF isCancel(ein) THEN '1' ELSE '9') EXTID 'FunctionCode',
+        deliveryNoteNumber(ein) EXTID 'DeliveryNoteID',
+        deliveryNoteDate = toChar(deliveryNoteDate(ein),'YYYYMMDD') EXTID 'DeliveryNoteDate',
+        contractName(ein) EXTID 'ContractName',
+        contractId(ein) EXTID 'ContractID',
+        contractDate = toChar(contractDate(ein),'YYYYMMDD') EXTID 'ContractDate',
+        invoiceSeries(ein) EXTID 'InvoiceSeries',
+        invoiceNumber(ein) EXTID 'InvoiceNumber'
+    PROPERTIES DRAW ein IN shipper
+        glnSupplier(ein) EXTID 'GLN',
+        nameSupplier(ein) EXTID 'Name',
+        countryCodeSupplier(ein) EXTID 'ShipperCountryCode',
+        countrySupplier(ein) EXTID 'ShipperCountry',
+        addressSupplier(ein) EXTID 'Address',
+        unpSupplier(ein) EXTID 'VATRegistrationNumber',
+        contactSupplier(ein) EXTID 'Contact'
+    PROPERTIES DRAW ein IN receiver
+        nameCustomer(ein) EXTID 'Name',
+        addressCustomer(ein) EXTID 'Address',
+        countryCodeCustomer(ein) EXTID 'ReceiverCountryCode',
+        countryCustomer(ein) EXTID 'ReceiverCountry',
+        overUNPCustomer(ein) EXTID 'VATRegistrationNumber'
+    PROPERTIES DRAW ein IN shipFrom
+        glnSupplierStock(ein) EXTID 'GLN',
+        addressSupplierStock(ein) EXTID 'Address',
+        contactSupplierStock(ein) EXTID 'Contact'
+    PROPERTIES DRAW ein IN shipTo
+        addressCustomerStock(ein) EXTID 'Address'
+    PROPERTIES DRAW ein IN carrier
+        deliveryContact(ein) EXTID 'DeliveryContact',
+        proxyID(ein) EXTID 'ProxyID',
+        proxyDate = toChar(proxyDate(ein),'YYYYMMDD') EXTID 'ProxyDate',
+        partyIssuingProxyName(ein) EXTID 'PartyIssuingProxyName'
+    PROPERTIES DRAW ein
+        orderID(ein) EXTID 'OrderID',
+        currency(ein) EXTID 'Currency'
+
+    OBJECTS f = ExtraField EXTID 'ExtraField'
+    FILTERS eInvoice(f) == ein
+    PROPERTIES DRAW f
+        name(f) EXTID 'FieldName',
+        code(f) EXTID 'FieldCode',
+        value(f) EXTID 'FieldValue'
+
+    OBJECTS d = EInvoiceDetail EXTID 'LineItem' IN despatchAdviceLogisticUnitLineItem
+    FILTERS eInvoice(d) == ein
+    PROPERTIES DRAW d
+        lineItemNumber(d) EXTID 'LineItemNumber',
+        lineItemSign(d) EXTID 'LineItemSign',
+        lineItemID(d) EXTID 'LineItemID',
+        itemCustomCode(d) EXTID 'ItemCustomCode',
+        deliveryTypePrev(d) EXTID 'DeliveryTypePrev',
+        deliveryNotePrev(d) EXTID 'DeliveryNotePrev',
+        deliveryNoteDatePrev = toChar(deliveryNoteDatePrev(d),'YYYYMMDD') EXTID 'DeliveryNoteDatePrev',
+        deliveryNotePrevLineID(d) EXTID 'DeliveryNotePrevLineID',
+        lineItemBuyerID(d) EXTID 'LineItemBuyerID',
+        lineItemSupplierID(d) EXTID 'LineItemSupplierID',
+        lineItemName(d) EXTID 'LineItemName',
+        quantityDespatched(d) EXTID 'QuantityDespatched',
+        lineItemQuantityUOM = mapToNewUOM(lineItemQuantityUOM(d)) EXTID 'LineItemQuantityUOM',
+        quantityDespatchedSPT(d) EXTID 'QuantityDespatchedSPT',
+        lineItemQuantitySPT(d) EXTID 'LineItemQuantitySPT',
+        countryOfOrigin(d) EXTID 'CountryOfOrigin',
+        expiryDate = toChar(expiryDate(d),'YYYYMMDD') EXTID 'BestBeforeDate',
+        valueVAT(d) EXTID 'TaxRate',
+        additionalInformation(d) EXTID 'AdditionalInformation',
+        manufactureDate = toChar(manufactureDate(d),'YYYYMMDD') EXTID 'LineItemProductDate',
+        lineItemAmountWithoutCharges(d) EXTID 'LineItemAmountWithoutCharges',
+        lineItemAmountCharges(d) EXTID 'LineItemAmountCharges' ,
+        lineItemAmount(d) EXTID 'LineItemAmount',
+        lineItemPrice(d) EXTID 'LineItemPrice',
+        lineItemPriceSPT(d) EXTID 'LineItemPriceSPT',
+        lineItemManufacturerOutputPrice(d) EXTID 'LineItemManufacturerPrice',
+        lineItemAmountExcise(d) EXTID 'LineItemAmountExcise'
+
+    OBJECTS lineItemIdentification = EInvoiceLotDetail EXTID 'LineItemIdentification'
+    FILTERS eInvoiceDetail(lineItemIdentification) == d, isUpperLevelCodeMark(lineItemIdentification)
+
+    PROPERTIES IN groupPackingHeader
+        groupPackingCodeMark = encodeTextNoNewLines(idParent(lineItemIdentification),'base64') EXTID 'GroupPackingCodeMark',
+        upperLevelCodeMark = encodeTextNoNewLines(id(lineItemIdentification),'base64') EXTID 'UpperLevelCodeMark'
+
+    OBJECTS pdl = EInvoiceLotDetail EXTID 'FieldCodeMark' IN fieldCodeMarkHeader
+    PROPERTIES  pid = encodeTextNoNewLines(id(pdl),'base64') EXTID 'value'
+    FILTERS eInvoiceDetail(pdl) == d, lineItemIdentification = parent(pdl), isFieldCodeMark(pdl)
+
+    OBJECTS dl = EInvoiceLotDetail EXTID 'FieldCodeMark' IN exportfieldCodeMarkHeader
+    PROPERTIES  id = encodeTextNoNewLines(id(dl),'base64') EXTID 'value'
+    FILTERS eInvoiceDetail(dl) == d, isFieldCodeMark(dl), NOT parent(dl)
+
+    OBJECTS if = ItemExtraField EXTID 'LineItemExtraField'
+    FILTERS eInvoiceDetail(if) == d
+    PROPERTIES DRAW if
+        name(if) EXTID 'FieldName',
+        code(if) EXTID 'FieldCode',
+        value(if) EXTID 'FieldValue'
+
+    OBJECTS eint = EInvoice EXTID 'Total'
+    FILTERS eint == ei
+    PROPERTIES DRAW ein
+        totalAmountWithoutCharges(eint) EXTID 'TotalAmountWithoutCharges',
+        totalAmountCharges(eint) EXTID 'TotalAmountCharges',
+        totalAmount(eint) EXTID 'TotalAmount',
+        totalLineItem(eint) EXTID 'TotalLineItem',
+        totalLineItemQuantity(eint) EXTID 'TotalLineItemQuantity',
+        totalAmountExcise(eint) EXTID 'TotalAmountExcise'
+;

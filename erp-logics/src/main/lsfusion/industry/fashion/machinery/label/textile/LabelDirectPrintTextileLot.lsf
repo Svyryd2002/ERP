@@ -1,0 +1,160 @@
+MODULE LabelDirectPrintTextileLot;
+
+REQUIRE LabelDirectPrintTextile, Lot;
+
+NAMESPACE Label;
+
+stickerTransaction = DATA StickerTransaction(Lot) INDEXED;
+dateTimeStickerTransaction 'Дата/время печати' (Lot l) = dateTime(stickerTransaction(l));
+printed 'Напечатана' (Lot l) = stickerTransaction(l) AND NOT skipReports(stickerTransaction(l)) MATERIALIZED;
+skipPrint 'Запрет печати' = ABSTRACT BOOLEAN (Lot);
+notPrinted (Lot l) = l IS Lot AND NOT printed(l) MATERIALIZED INDEXED;
+
+countNotPrintedLot 'Кол-во ненапечатанных марок' = GROUP SUM 1 IF notPrinted(Lot l) AND NOT skipPrint(l) BY sku(l) MATERIALIZED;
+
+unPrint 'Отменить печать' (Lot l) {
+    NEWSESSION {
+        stickerTransaction(l) <- NULL;
+        APPLY;
+    }
+} TOOLBAR CONFIRM;
+
+EXTEND FORM lots
+    PROPERTIES(l) READONLY AFTER nameSku(l) printed, dateTimeStickerTransaction
+    PROPERTIES(l) unPrint SHOWIF printed(l)
+;
+
+@defineOption(testDatamatrix, 'Тестовый datamatrix для печати', STRING, items);
+@defineOption(printTestDatamartix, 'Печатать тестовый datamatrix', BOOLEAN, items);
+@defineOption(datamartixTag, 'Тег datamatrix в шаблонах этикеток (с префиксом и постфиксом)', STRING, items);
+@defineOption(logPrintDatamartix, 'Записывать в лог переданные на печать datamatrix', BOOLEAN, items);
+
+DESIGN options {
+    items {
+        NEW printDatamatrix {
+            caption = 'Параметры печати datamatrix';
+            MOVE PROPERTY(testDatamatrix());
+            MOVE PROPERTY(printTestDatamartix());
+            MOVE PROPERTY(datamartixTag());
+            MOVE PROPERTY(logPrintDatamartix());
+        }
+    }
+}
+
+countLots 'Кол-во марок' (StickerTransaction stickerTransaction) = GROUP SUM 1 BY stickerTransaction(Lot l);
+
+EXTEND FORM stickerTransactions
+    PROPERTIES(l) READONLY countLots AFTER quantity(l)
+
+    OBJECTS lot = Lot
+    PROPERTIES (lot) READONLY id, idSku, nameSku
+    FILTERS stickerTransaction(lot) == l
+;
+
+DESIGN stickerTransactions {
+    main {
+        MOVE BOX(lot) { fill = 0.3; }
+    }
+}
+
+// пока усложнять резервированием марок через APPLY не будем, поэтому на 2х рабочих местах на 1 товар лучше не печатать
+preparePrintLot(StickerTransaction stickerTrans) {
+    IF NOT datamartixTag() THEN {
+        MESSAGE 'Для печати этикеток с марками должен быть задан тег Datamatrix';
+        RETURN;
+    }
+    
+    LOCAL lotToPrint = Lot();
+    lotToPrint() <- GROUP MIN Lot l IF notPrinted(l) AND NOT skipPrint(l) AND sku(l) = item(stickerTrans);
+    stickerTransaction(lotToPrint()) <- stickerTrans;
+
+    IF logPrintDatamartix() THEN {
+        logToFile('labelDirectPrint', '[Select datamatrix] ' + id(lotToPrint())
+            + ' , computer: ' + hostname(currentComputer()) + ', user: ' + login(currentUser()));
+    }
+    
+    IF code(lotToPrint()) THEN
+        fullFormattedText() <- replace(formattedText(), datamartixTag(), code(lotToPrint()));
+    ELSE
+        fullFormattedText() <- replace(formattedText(), datamartixTag(), '');
+}
+
+dropDatamartixTag 'Очистить тег Datamartix' () {
+    fullFormattedText() <- replace(fullFormattedText(), datamartixTag(), '') WHERE datamartixTag();
+}
+
+singlePrintLotSendToPrinter ABSTRACT LIST (StickerTransaction); // Для печати этикеток с марками без цикла
+useSinglePrintLotSendToPrinter = ABSTRACT BOOLEAN ();
+
+extraPreparePrintLot ABSTRACT LIST (StickerTransaction, INTEGER);
+
+useCustomSendToPrinter () += TRUE;
+customSendToPrinter (StickerTransaction stickerTrans) + {
+    IF countNetworkPrinter(stock(stickerTrans)) THEN {
+
+        IF countPrinters(stock(stickerTrans),printLabelType(stickerTrans)) == 1 AND notShowNetworkPrinterDialog() THEN {
+            printer() <- currentPrinter(stock(stickerTrans), printLabelType(stickerTrans));
+        } ELSE {
+            DIALOG networkPrintersLabel OBJECTS s = stock(stickerTrans), l = printLabelType(stickerTrans), p INPUT NOMANAGESESSION DO
+                printer() <- p;
+        }
+
+        CASE WHEN networkPrinterType(printer()) == NetworkPrinterType.clientComPort THEN {
+            IF NOT printTestDatamartix() AND lotPrint(labelType(stickerTrans)) AND item(stickerTrans) THEN {
+                IF NOT useSinglePrintLotSendToPrinter() THEN {
+                    FOR iterate(INTEGER i, 1, quantity(stickerTrans)) NOINLINE DO {
+                        preparePrintLot(stickerTrans);
+                        extraPreparePrintLot(stickerTrans, i);
+                        sendToPrinterClientComPort(stickerTrans); // внутри цикла, т.к. если хоть одна отправилась - уже считаем транзакцию напечатанной
+                    }
+                } ELSE {
+                    singlePrintLotSendToPrinter(stickerTrans);
+                    sendToPrinterClientComPort(stickerTrans);
+                }
+            }
+            ELSE {
+                dropDatamartixTag();
+                sendToPrinterClientComPort(stickerTrans);
+            }
+        }
+
+        WHEN networkPrinterType(printer()) == NetworkPrinterType.clientFile THEN {
+            IF NOT printTestDatamartix() AND lotPrint(labelType(stickerTrans)) AND item(stickerTrans) THEN {
+                IF NOT useSinglePrintLotSendToPrinter() THEN {
+                    FOR iterate(INTEGER i, 1, quantity(stickerTrans)) NOINLINE DO {
+                        preparePrintLot(stickerTrans);
+                        extraPreparePrintLot(stickerTrans, i);
+                        sendToPrinterClientFile(stickerTrans);
+                    }
+                } ELSE {
+                    singlePrintLotSendToPrinter(stickerTrans);
+                    sendToPrinterClientFile(stickerTrans);
+                }
+            }
+            ELSE {
+                dropDatamartixTag();
+                sendToPrinterClientFile(stickerTrans);
+            }
+        }
+        ELSE {  // в том числе, для NetworkPrinterType.clientPrintService
+            IF NOT printTestDatamartix() AND lotPrint(labelType(stickerTrans)) AND item(stickerTrans) THEN {
+                IF NOT useSinglePrintLotSendToPrinter() THEN {
+                    FOR iterate(INTEGER i, 1, quantity(stickerTrans)) NOINLINE DO {
+                        preparePrintLot(stickerTrans);
+                        extraPreparePrintLot(stickerTrans, i);
+                        sendToPrinterDefault(stickerTrans);
+                    }
+                } ELSE {
+                    singlePrintLotSendToPrinter(stickerTrans);
+                    sendToPrinterDefault(stickerTrans);
+                }
+            }
+            ELSE {
+                dropDatamartixTag();
+                sendToPrinterDefault(stickerTrans);
+            }
+        }
+    }
+    ELSE
+        MESSAGE 'Принтеры не найдены' NOWAIT;
+}

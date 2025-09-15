@@ -1,0 +1,314 @@
+MODULE ArtixSSC;
+
+REQUIRE CashRegisterPriceTransaction, ItemSSC, ArtixSettings;
+
+NAMESPACE Artix;
+
+
+zeroDefaultQuantityScales 'Количество 0 по умолчанию для дробных товаров' = DATA BOOLEAN (CashRegisterModel);
+useNewTaraMode 'Тарирование на кассе' = DATA BOOLEAN (CashRegisterModel);
+idCatalog 'ID Каталога для тары' = DATA INTEGER (CashRegisterModel);
+idCatalogTara = idCatalog(cashRegisterSID('Artix')) IF useNewTaraMode(cashRegisterSID('Artix'));
+usePassScalesForSplit 'Проверять на признак весового вместо дробного' = DATA BOOLEAN (CashRegisterModel);
+
+EXTEND FORM cashRegisterModel 
+    PROPERTIES (c) SHOWIF sid(c) == 'Artix' usePassScalesForSplit, zeroDefaultQuantityScales, useNewTaraMode
+    PROPERTIES (c) idCatalog SHOWIF useNewTaraMode(c);
+    
+DESIGN cashRegisterModel{
+    artix {
+        MOVE PROPERTY (usePassScalesForSplit(c));
+        MOVE PROPERTY (zeroDefaultQuantityScales(c));
+        MOVE PROPERTY (useNewTaraMode(c));
+        MOVE PROPERTY (idCatalog(c));
+    } 
+}
+
+useNewTaraMode 'Тарирование на кассе' = DATA BOOLEAN (GroupCashRegister);
+EXTEND FORM groupCashRegister
+    PROPERTIES (grc) useNewTaraMode SHOWIF useNewTaraMode(cashRegisterModel(grc));
+DESIGN groupCashRegister {
+    topContainer {
+        MOVE PROPERTY(useNewTaraMode(grc));
+    }
+}
+
+isUseNewTaraMode 'Тарирование на кассе' (GroupCashRegister cr) = useNewTaraMode(cashRegisterModel(cr)) AND useNewTaraMode(cr);
+isUseNewTaraMode 'Тарирование на кассе' = ABSTRACT VALUE BOOLEAN (Sku);
+isUseNewTaraMode(GroupCashRegister cr, Sku s) = (isUseNewTaraMode(cr) AND s IS Sku) OR isUseNewTaraMode(s);
+//
+CLASS TaraMode 'Режим использования тары' {
+    mode7 '7 - отнимать значение веса тары', 
+    mode8 '8 – игнорировать вес тары' 
+}
+
+id = ABSTRACT VALUE INTEGER (TaraMode);
+id(TaraMode t) += CASE
+    WHEN t == TaraMode.mode7 THEN 7
+    WHEN t == TaraMode.mode8 THEN 8;
+
+forceLoad = ABSTRACT VALUE BOOLEAN (TaraMode);
+
+name(TaraMode t) = staticCaption(t) IF t IS TaraMode;
+
+overTaraModeN 'Тарирование на кассе' = ABSTRACT TaraMode (Item);
+dataTaraModeN 'Тарирование на кассе' = DATA TaraMode (Item) CHARWIDTH 20 IN itemSSC;
+@defineItemGroupObject(taraModeN, 'Тарирование на кассе', TaraMode, nameTaraModeN, itemSSC);
+taraModeN 'Тарирование на кассе' (Item i) = OVERRIDE dataTaraModeN(i), taraModeN(itemGroup(i)), overTaraModeN(i) IN itemSSC;
+nameTaraModeN 'Тарирование на кассе' (Item i) = name(taraModeN(i)) IN itemSSC CHARWIDTH 10;
+
+EXTEND FORM item PROPERTIES(i) nameTaraModeN SHOWIF showItemSSC(i);
+EXTEND FORM items PROPERTIES(i) READONLYIF isReadonly() BEFORE deletei nameTaraModeN SHOWIF showAnyItemSSC(g);
+
+@difineSSCAttribute(BOOLEAN, isTara, 'Упаковка для тарирования на кассе');
+overSplit = ABSTRACT VALUE BOOLEAN (Item);
+
+overArtixInfo = ABSTRACT TEXT (MachineryPriceTransaction, Barcode);
+
+skipLoadSSC = ABSTRACT BOOLEAN (GroupMachinery);
+skipLoadTaraCapacity = ABSTRACT BOOLEAN (GroupMachinery);
+//стараемся выполнять последним
+createAttribute(MachineryPriceTransaction mpt, GroupMachinery gm) + {
+    IF sidModel(gm) == 'Artix' THEN {
+        
+        IF usePassScalesForSplit(model(gm)) THEN {
+            split(mpt, Barcode b) <- TRUE WHERE in(mpt, b) AND split(UOM(sku(b))) AND passScales(b);
+            //для того чтобы если разная дробность создалось новая единица измерения
+            idUOM(mpt, Barcode b) <- '-' + idUOM(mpt, b) WHERE in(mpt, b) AND split(mpt, b) AND NOT split(UOM(sku(b)));
+        } ELSE {
+            split(mpt, Barcode b) <- NULL WHERE in(mpt, b) AND split(mpt, b) AND NOT split(UOM(sku(b)));
+        }
+      
+        info(mpt, Barcode b) <- ('\{"artix":\{'+
+                (CONCAT ',',
+                    '"age":' + age(sku(b)),
+                    '"ageverify":1' IF ageVerify(sku(b)),
+                    '"visualverify":1' IF visualVerify(sku(b)) AND NOT skipLoadSSC(gm),
+                    '"lowweight":1' IF lowWeight(sku(b)) AND NOT skipLoadSSC(gm),
+                    '"weightcontrolbypass":1' IF weightControlBypass(sku(b)) AND NOT skipLoadSSC(gm),
+                    '"requirequantitymanual":1' IF requireQuantityManual(sku(b)) AND NOT skipLoadSSC(gm),
+                    '"requirequantityscales":1' IF requireQuantityScales(sku(b)) AND NOT skipLoadSSC(gm),
+                    ('"taracapacity":' + taraCapacity(sku(b))) IF NOT skipLoadTaraCapacity(gm) AND taraModeN(sku(b)) AND NOT isTara(sku(b)) ,
+                    ('"taramode":' + id(taraModeN(sku(b)))) IF isUseNewTaraMode(groupMachinery(mpt)) OR isUseNewTaraMode(sku(b)),
+                    ('"cquant":' + taraCapacity(sku(b))) IF isTara(sku(b)) AND (isUseNewTaraMode(groupMachinery(mpt)) OR isUseNewTaraMode(sku(b))),
+                    '"defaultquantity" : 0.0' IF zeroDefaultQuantityScales(model(groupMachinery(mpt))) AND (split(b) AND NOT requireQuantityScales(sku(b)) OR overSplit(sku(b))),
+                    overArtixInfo(mpt,b)
+                )
+                +'\}\}') WHERE in(mpt, b);
+    }
+}
+
+//товар
+imageArtix = DATA IMAGEFILE (Item) TABLE itemImage;
+
+WHEN CHANGED (image(Item i)) DO { 
+    imageArtix(i) <- NULL;
+}
+
+overName = ABSTRACT ISTRING[255](Item);
+
+orderArtix 'Порядок отображения для Artix' = DATA LOCAL INTEGER (Item);
+idParent = DATA LOCAL STRING (Item);
+exportTara = DATA LOCAL BOOLEAN (Item);
+
+//группа
+imageArtix 'Изображение для Artix' = DATA IMAGEFILE (CustomGroup);
+orderArtix 'Порядок отображения для Artix' = DATA INTEGER (CustomGroup);
+export = DATA LOCAL BOOLEAN (CustomGroup);
+
+EXTEND FORM customGroups
+    PROPERTIES (g) READONLY imageArtix,orderArtix;
+    
+EXTEND FORM customGroup
+    PROPERTIES (g) imageArtix, orderArtix;
+
+//группа
+dataCustomGroupTypeArtix = DATA CustomGroupType(GroupCashRegister);
+nameCustomGroupTypeArtix 'Тип классификатора КСО'(GroupCashRegister gs) = name(dataCustomGroupTypeArtix(gs));
+
+
+skipFilterBalance = ABSTRACT BOOLEAN (GroupCashRegister, Sku);
+beforeExport ABSTRACT LIST (GroupCashRegister);
+beforeFullExport ABSTRACT LIST (GroupCashRegister);
+afterFullExport ABSTRACT LIST (GroupCashRegister);
+
+//выгрузка
+skipFilterBalance 'Не фильтровать по остаткам' = DATA LOCAL NESTED BOOLEAN ();
+doClear 'С очисткой' = DATA LOCAL NESTED BOOLEAN ();
+
+encodeBase64 = FORMULA STRING 'regexp_replace(encode(($1),\'base64\'), E\'[\\n\\r]+\', \' \', \'g\' )';
+
+convertImageArtix(Sku s, IMAGEFILE f){
+    TRY {
+        convertedImage() <- NULL;
+        convertImage(f, 'jpg');
+        imageArtix(s) <- convertedImage();
+        
+        getFileSize(FILE(imageArtix(s)));
+        LOCAL count = INTEGER ();
+        count() <- 0;
+        
+        WHILE fileSize() > 45000 AND count() < 5 DO {
+            resizeImage(imageArtix(s), sqrt(DOUBLE(fileSize())/40000));
+            imageArtix(s) <- resizedImage();
+            
+            getFileSize(FILE(imageArtix(s)));
+            count() <- count() + 1;
+        }
+    }
+}
+
+extraTextPickList = DATA LOCAL TEXT();
+createFilePickList (GroupCashRegister gm) {
+    LOCAL rezult = TEXT ();
+    
+    IF doClear() THEN {
+        rezult() <-'\{"command": "clearPicklist"\}\n---\n';
+    }
+    
+    rezult() <- CONCAT '', rezult(),
+                    (GROUP CONCAT ('\{"command": "addPicklist","picklist": \{' + 
+                        (CONCAT ',', 
+                            '"code": "' + id(CustomGroup cg) + '"',
+                            '"name": "' + escapeJSONValue(name(cg)) + '"',
+                            '"image": "' + encodeBase64(imageArtix(cg)) + '"',
+                            '"parent": ' + (OVERRIDE '"'+(id(parent(cg)) IF export(parent(cg)))+'"', 'null'),
+                            '"itemorder": ' + orderArtix(cg)
+                        ) 
+                    + '\}\}') IF export(cg), '\n---\n' ORDER level(cg), cg)
+                +'\n---\n';
+    rezult() <- CONCAT '', rezult(),
+                    (GROUP CONCAT ('\{"command": "addPicklist","picklist": \{' + 
+                        (CONCAT ',', 
+                            '"code": "' + id(Sku s) + '"',
+                            '"name": "' + escapeJSONValue(OVERRIDE overName(s), name(s)) + '"',
+                            '"image": "' + encodeBase64(imageArtix(s)) + '"',
+                            '"parent": "' + idParent(s) + '"',
+                            '"tmccode": "' + idBarcode(s) + '"',
+                            '"itemorder": ' + orderArtix(s)
+                        ) 
+                    + '\}\}') IF idParent(s), '\n---\n' ORDER s)
+                +'\n---\n';
+
+    IF doClear() THEN {
+        rezult() <- CONCAT '', rezult(), '\{"command": "clearInventCatalog"\}\n---\n';
+    }
+    
+    IF (GROUP SUM 1 IF isUseNewTaraMode(gm, Sku s) AND exportTara(s)) THEN {
+        rezult() <- CONCAT '', rezult(),
+                        ('\{"command": "addCatalog","catalog": \{' + 
+                            (CONCAT ',', 
+                                '"catalogid": "' + idCatalogTara() + '"',
+                                '"catalogname": "Упаковка"',
+                                '"type": 0'
+                            )
+                        + '\}\}') 
+                    +'\n---\n';
+        rezult() <- CONCAT '', rezult(),
+                        (GROUP CONCAT ('\{"command": "addInventCatalog","inventcatalog": \{' + 
+                            (CONCAT ',', 
+                                '"tmccode": "' + overId(Sku s) + '"',
+                                '"catalogId": ' + idCatalogTara() + '',
+                                '"tmcprice": ' + (GROUP MAX price(Barcode b) IF s == sku(b)) + '',
+                                '"image": "' + encodeBase64(imageArtix(s)) + '"'
+                            ) 
+                        + '\}\}') IF isUseNewTaraMode(gm, s) AND exportTara(s), '\n---\n' ORDER s)
+                    +'\n---\n';
+    }
+                
+    rezult() <- CONCAT '', rezult(), extraTextPickList();
+    
+    createFilesArtix(rezult(), directoryPickList(gm));
+
+}
+
+exportPickList 'Выгрузить' (GroupCashRegister gm) {       
+    IF NOT directoryPickList(gm) THEN {
+        MESSAGE name(gm) +': Не задан путь выгрузки пиклиста' NOWAIT;
+        RETURN;
+    }
+    
+    idParent(Sku s) <- id(customGroup(dataCustomGroupTypeArtix(gm), s)) IF (currentBalance(s, stock(gm)) OR skipFilterBalance(gm, s) OR skipFilterBalance()) 
+                    AND customGroup(dataCustomGroupTypeArtix(gm), s) AND active(s); 
+    
+    export(CustomGroup cg) <- customGroupType(cg) == dataCustomGroupTypeArtix(gm) AND (GROUP SUM 1 IF isParent(cg, Sku s) AND idParent(s));
+
+    exportTara(Sku s) <- TRUE IF isTara(s) AND (currentBalance(s, stock(gm)) OR skipFilterBalance(gm, s) OR skipFilterBalance()) AND active(s);
+    
+    beforeExport(gm);
+    beforeFullExport(gm);
+    
+    IF NOT (GROUP SUM 1 IF idParent(Sku s)) THEN {
+        MESSAGE name(gm) +': Нет товаров к выгрузке' NOWAIT;
+        RETURN;
+    }
+    
+    NEWSESSION NESTED LOCAL {
+        FOR (idParent(Sku s) OR exportTara(s)) AND hasImage(s) AND NOT imageArtix(s) DO {
+            convertImageArtix(s, (OVERRIDE smallImage(s), image(s)));
+        }
+        APPLY NESTED LOCAL;
+    }
+    
+    createFilePickList(gm);
+    
+    IF NOT artixError() THEN {
+        afterFullExport(gm);
+        MESSAGE name(gm) +': Пиклист выгружен' NOWAIT;
+    }
+}
+
+exportPickListAndClose 'Выгрузить' (GroupMachinery gm) {
+    exportPickList(gm);
+    formClose();
+}
+
+FORM exportParams 'Пиклист'
+    OBJECTS gm = GroupCashRegister PANEL
+    PROPERTIES () skipFilterBalance, doClear
+    PROPERTIES (gm) exportPickListAndClose
+;
+DESIGN exportParams {
+    NEW a{
+        MOVE PROPERTY (skipFilterBalance());
+        MOVE PROPERTY (doClear());
+        NEW b{
+            horizontal = TRUE;
+            MOVE PROPERTY (exportPickListAndClose(gm));
+            MOVE PROPERTY (formClose());
+        }
+    }
+    REMOVE TOOLBARBOX ;
+}
+
+exportPickListForm 'Выгрузить Пиклист' (GroupCashRegister gm) {
+    SHOW exportParams OBJECTS gm = gm;
+}
+
+EXTEND FORM groupCashRegister 
+    PROPERTIES (grc) SHOWIF sidModel(grc) == 'Artix' nameCustomGroupTypeArtix, exportPickListForm;
+    
+DESIGN groupCashRegister{
+    topContainer{
+        MOVE PROPERTY (nameCustomGroupTypeArtix(grc));
+        MOVE PROPERTY (exportPickListForm(grc));
+    }
+}
+
+createAttribute(MachineryPriceTransaction mpt, GroupMachinery gm) + {
+    IF sidModel(gm) == 'Artix' AND dataCustomGroupTypeArtix(gm) THEN {
+        
+        //выгрузка в пиклист
+        idParent(Sku s) <- id(customGroup(dataCustomGroupTypeArtix(gm), s)) IF (currentBalance(s, stock(gm)) OR skipFilterBalance(gm, s) OR skipFilterBalance()) 
+                        AND customGroup(dataCustomGroupTypeArtix(gm), s) AND active(s) AND (GROUP SUM 1 IF in(mpt, Barcode b) AND s == sku(b));
+
+        exportTara(Sku s) <- TRUE IF isTara(s) AND (currentBalance(s, stock(gm)) OR skipFilterBalance(gm, s) OR skipFilterBalance()) 
+                        AND active(s) AND (GROUP SUM 1 IF in(mpt, Barcode b) AND s == sku(b));;
+        
+        beforeExport(gm);
+         
+        IF (GROUP SUM 1 IF idParent(Sku s)) THEN {
+            createFilePickList(gm);
+        }
+    }
+}

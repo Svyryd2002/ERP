@@ -1,0 +1,104 @@
+MODULE VetisAMSSubmitRequest;
+
+REQUIRE VetisAMS;
+
+NAMESPACE Vetis;
+
+GROUP submitApplicationRequest EXTID 'ws=http://api.vetrf.ru/schema/cdm/application/ws-definitions:submitApplicationRequest' : body;
+GROUP submitApplicationRequestApplication EXTID 'app=http://api.vetrf.ru/schema/cdm/application:application' : submitApplicationRequest;
+
+FORM submitApplicationRequest FORMEXTID 'soapenv=http://schemas.xmlsoap.org/soap/envelope/:Envelope'
+    OBJECTS r = ApplicationRequest PANEL
+    
+    PROPERTIES(r) IN submitApplicationRequest apiKey EXTID 'ws:apiKey'
+    PROPERTIES    IN submitApplicationRequestApplication 
+                        serviceId() EXTID 'app:serviceId', 
+                        issuerId(r) EXTID 'app:issuerId', 
+                        formatIssueDate(r) EXTID 'app:issueDate', 
+                        request(r) EXTID 'app:data'
+;
+
+applicationId = DATA LOCAL STRING ();
+status = DATA LOCAL STRING();
+
+GROUP submitApplicationResponse EXTID 'ws=http://api.vetrf.ru/schema/cdm/application/ws-definitions:submitApplicationResponse' : body;
+GROUP submitApplicationResponseApplication EXTID 'app=http://api.vetrf.ru/schema/cdm/application:application' : submitApplicationResponse;
+
+FORM submitApplicationResponse FORMEXTID 'soapenv=http://schemas.xmlsoap.org/soap/envelope/:Envelope'
+    PROPERTIES() IN submitApplicationResponseApplication applicationId
+;
+skipMessage 'Не отображать сообщение Запрос сформирован' = DATA BOOLEAN ();
+
+EXTEND FORM integrationData
+    PROPERTIES skipMessage()
+;
+
+DESIGN integrationData {
+    vetis {
+        MOVE PROPERTY(skipMessage());
+    }
+}
+
+submit (ApplicationRequest r) {
+    EXPORT submitApplicationRequest OBJECTS r = r XML;
+    
+    LOCAL response = FILE();
+    httpBusinessEntity() <- businessEntity(r);
+    TRY {
+        EXTERNAL HTTP POST urlAMS() HEADERS httpHeaders PARAMS exportFile() TO response;
+    } CATCH {
+        fileToString(response());
+        error(r) <- CONCAT '\n', 'Ошибка при формировании запроса к Ветис :', messageCaughtException(), resultString();
+        logToFile('vetis', error(r));
+        MESSAGE error(r);
+        RETURN;
+    }
+    
+    applicationId() <- NULL;
+    IMPORT submitApplicationResponse XML FROM response();
+    
+    id(r) <- applicationId();
+    IF NOT skipMessage() THEN  MESSAGE 'Запрос сформирован' NOWAIT;
+}
+
+submit(ApplicationRequest r, FILE f) {
+    fileToString(f);
+    request(r) <- rtrim(ltrim(replace(resultString(), '<?xml version="1.0" encoding="UTF-8"?>', ''), '\n'), '\n');
+    
+    submit(r);
+}
+
+data = DATA LOCAL TEXT();
+createApplicationRequest 'Отправить заявку' (BusinessEntity b) {
+    NEWSESSION NESTED (data[]) {
+        NEW r = ApplicationRequest {
+            businessEntity(r) <- b;
+            request(r) <- data();
+            submit(r);
+            APPLY;
+        }
+    }
+}
+
+EXTEND FORM applicationRequests
+    OBJECTS beo = BusinessEntity PANEL
+    PROPERTIES(beo) name SELECTOR
+    FILTERS own(beo)
+    
+    PROPERTIES 'Запрос' = data(), createApplicationRequest(beo)
+;
+
+DESIGN applicationRequests {
+    tabbedPane {
+        NEW actions {
+            caption = 'Действия';
+        }
+        NEW custom {
+            caption = 'Ручной запрос';
+            MOVE PROPERTY(name(beo)) { alignment = STRETCH; };
+            MOVE PROPERTY(data()) { panelCaptionVertical = TRUE; fill = 1; }
+            MOVE PROPERTY(createApplicationRequest(beo)) { alignment = STRETCH; }
+        }
+    }
+}
+

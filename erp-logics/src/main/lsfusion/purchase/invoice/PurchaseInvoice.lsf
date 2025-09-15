@@ -1,0 +1,493 @@
+MODULE PurchaseInvoice;
+
+REQUIRE Utils, PurchaseOrder, OrderInvoice, PurchaseOperation, PriceListLedger, InvoiceContract;
+
+NAMESPACE Purchase;
+
+//----------------------------------------------- Накладная ---------------------------------------------------//
+@defineInvoice(' (закупка)', customer, supplier, company, , Purchase, p);
+
+INDEX supplier(InvoiceDetail d), customer(d), sku(d);
+
+postedTime '{document.posted.time}' = ABSTRACT DATETIME (Invoice) IN posted;
+
+postedTime(UserInvoice o) += postedTime(o);
+
+lastInvoiceDetail (Sku s) = GROUP LAST (InvoiceDetail d) ORDER dateTime(d) WHERE isPosted(d) BY sku(d);
+
+selected 'Отм.' = DATA LOCAL NESTED BOOLEAN (Invoice); 
+
+EXTEND FORM invoices
+    PROPERTIES(i) BACKGROUND background(i) selected BEFORE isClosed(i)
+;
+
+idCustomerStock(Invoice invoice) = id(customerStock(invoice));
+idSupplierStock(Invoice invoice) = id(supplierStock(invoice));
+//
+//numberByTime(i) = [GROUP LAST 1 BY supplierInvoice(i) ORDER timeInvoice(i)](supplierInvoice(i)); 
+//
+@extendFormFilterAccessStock(Invoice, i, invoices, customerStock, company);
+
+in(Invoice i) += i IS Invoice;
+
+// Добавляем партии
+@defineInvoiceBatch(customer, , Purchase, ' (закупка)', p);
+@defineInvoiceBatchDialog();
+
+@defineInvoiceDestination(supplier, customer);
+@defineInvoiceStockDestination(supplierStock, customerStock);
+
+// вторая валюта
+@defineInvoiceHomeCurrency(customer);
+
+// условия оплаты
+@defineInvoicePaymentCondition(' (закупка)');
+                                              
+// страна
+country(InvoiceDetail invoiceDetail) = country(customerStock(invoice(invoiceDetail)));
+country(UserInvoiceDetail invoiceDetail) = country(customerStock(userInvoice(invoiceDetail)));
+
+//----------------------------------------------- Операции -----------------------------------------------------//
+
+@defineDocumentOperationContainer(invoice, i);
+
+overDefaultPriceRound = ABSTRACT VALUE INTEGER (UserInvoiceDetail);
+defaultPriceRoundCalc( UserInvoiceDetail userInvoiceDetail) += OVERRIDE overDefaultPriceRound(userInvoiceDetail), defaultPriceRound(operation(userInvoiceDetail));
+
+CONSTRAINT CHANGED(operation(UserInvoice i)) AND forbidInvoice(operation(i))
+    CHECKED BY operation[UserInvoice]
+    MESSAGE 'Запрещено вводить накладные по выбранной операции';            
+
+backgroundOperation(Invoice i) += WHEN i IS Invoice THEN background(i);
+
+@defineInvoiceNegativeQuantityConstraint();
+
+@extendFormFilterRoleAccess(invoice, i, invoices);
+@defineDocumentOperationConstraint(invoice, 'накладная (закупка)', Purchase);
+
+@defineDocumentOperationPriceListType(userInvoice, 'накладной (закупка)', userInvoice);
+
+@defineDocumentOperationLegalEntity(userInvoice, supplier, 'Поставщик');
+@deriveDocumentOperationLegalEntity(userInvoice, supplier, userInvoice);
+@defineDocumentOperationLegalEntity(userInvoice, customer, 'Покупатель');
+@deriveDocumentOperationLegalEntity(userInvoice, customer, userInvoice);
+@defineDocumentOperationStock(userInvoice, supplier, 'Склад поставщика');
+@deriveDocumentOperationStock(userInvoice, supplier, userInvoice);
+@defineDocumentOperationStock(userInvoice, customer, 'Склад покупателя');
+@deriveDocumentOperationStock(userInvoice, customer, userInvoice);
+
+@defineDocumentOperationRoleOver(userInvoice, purchase);
+        
+DESIGN operation {
+    showContainer {
+        NEW homeContainer {
+            caption = 'Конвертация';
+        }
+    }
+}
+@defineOperationProperty(isHomeCurrency, 'Конвертация', homeContainer);
+@deriveDocumentOperationProperty(UserInvoice, isHomeCurrency);
+
+typeExchange = DATA TypeExchange (Operation);
+nameTypeExchange 'Тип обмена' (Operation operation) = name(typeExchange(operation));
+
+EXTEND FORM operation
+     PROPERTIES(o) nameTypeExchange AFTER isHomeCurrency(o)
+ ;
+DESIGN operation {
+    homeContainer {
+        MOVE PROPERTY(nameTypeExchange(o));
+    }
+}
+    
+@deriveDocumentOperationProperty(UserInvoice, typeExchange);
+
+operation[Invoice.Invoice](Invoice o) += operation(o);
+// Добавляем в копирование инвойсов
+overCopy(Invoice s, UserInvoice d) + { 
+    operation(d) <- operation(s);
+}
+
+@defineOperationFilterProperty(invoice, i, invoices, nameFilterInvoiceCustomUser);
+// -------------------------------------------- Инвойс на основе заказа -------------------------------------- //
+
+notFillPriceInvoiceOrder 'Не использовать цены в накладной из заказа' = DATA BOOLEAN (Operation);
+EXTEND FORM operation
+    PROPERTIES(o) notFillPriceInvoiceOrder
+;
+
+DESIGN operation {
+    paramsContainer {
+        MOVE PROPERTY(notFillPriceInvoiceOrder(o));
+    }
+}
+prevList (PriceListType priceListType, UserInvoiceDetail userInvoiceDetail) += WHEN sku(userInvoiceDetail) AND differentOrganizations(priceListType) THEN  
+                                                     prevPriceA(priceListType,
+                                                                sku(userInvoiceDetail),
+                                                                customerStock(userInvoiceDetail),
+                                                                supplier(userInvoiceDetail),
+                                                         dateTime(userInvoiceDetail));
+@defineOrderInvoice(' (закупка)', customer);
+
+// --------------------------- Себестоимость ---------------------------------- //
+
+extraCostPrice = ABSTRACT NUMERIC[16,4] (InvoiceDetail) MATERIALIZED;
+extraCostPrice = ABSTRACT VALUE NUMERIC[16,4] (UserInvoiceDetail) MATERIALIZED;
+extraCostPrice (UserInvoiceDetail detail) += extraCostPrice(detail);
+
+customCostPrice = ABSTRACT NUMERIC[20,8](InvoiceDetail) MATERIALIZED;
+customCostPrice = ABSTRACT NUMERIC[20,8](UserInvoiceDetail) MATERIALIZED;
+customCostPrice(UserInvoiceDetail detail) += customCostPrice(detail);
+
+certificateCostPrice = ABSTRACT NUMERIC[16,4](InvoiceDetail) MATERIALIZED;
+certificateCostPrice = ABSTRACT NUMERIC[16,4](UserInvoiceDetail) MATERIALIZED;
+certificateCostPrice(UserInvoiceDetail detail) += certificateCostPrice(detail);
+
+incomePrice (InvoiceDetail detail) = IF isHomeCurrency(invoice(detail)) THEN
+                                       homePrice(detail)
+                                    ELSE price(detail);
+incomeSum(invoice) = GROUP SUM incomePrice(InvoiceDetail detail) * quantity(detail) BY invoice(detail);
+
+incomePrice (UserInvoiceDetail detail) = IF isHomeCurrency(userInvoice(detail)) THEN
+                                           homePrice(detail)
+                                        ELSE price(detail);
+incomeSum(invoice) = GROUP SUM incomePrice(UserInvoiceDetail detail) * quantity(detail) BY userInvoice(detail);
+
+// todo : переделать на обычный +, чтобы incomePriceInvoiceDetail суммировался с остальными через OVERRIDE, 0
+costPrice(InvoiceDetail detail) = NUMERIC[16,4] (incomePrice(detail) (+) extraCostPrice(detail) (+)
+                                                customCostPrice(detail) (+) certificateCostPrice(detail)) IF incomePrice(detail);
+
+costPrice(UserInvoiceDetail detail) = NUMERIC[16,4] (incomePrice(detail) (+) extraCostPrice(detail) (+)
+                                                    customCostPrice(detail) (+) certificateCostPrice(detail)) IF incomePrice(detail);
+
+//-- Суммы
+extraCostSum = ABSTRACT NUMERIC[18,4] (InvoiceDetail);
+extraCostSum = ABSTRACT VALUE NUMERIC[18,4] (UserInvoiceDetail);
+extraCostSum (UserInvoiceDetail detail) += extraCostSum(detail);
+
+customCostSum = ABSTRACT NUMERIC[18,4](InvoiceDetail);
+customCostSum = ABSTRACT NUMERIC[18,4](UserInvoiceDetail);
+customCostSum(UserInvoiceDetail detail) += customCostSum(detail);
+
+certificateCostSum = ABSTRACT NUMERIC[18,4](InvoiceDetail);
+certificateCostSum = ABSTRACT NUMERIC[18,4](UserInvoiceDetail);
+certificateCostSum(UserInvoiceDetail detail) += certificateCostSum(detail);
+
+overIncomeSum = ABSTRACT NUMERIC[18,4](UserInvoiceDetail);
+incomeSum (UserInvoiceDetail detail) = IF isHomeCurrency(invoice(detail)) THEN
+                                       homeSum(detail)
+                                    ELSE OVERRIDE overIncomeSum(detail), sum(detail);
+
+costSum(UserInvoiceDetail detail) = NUMERIC[18,4] (incomeSum(detail) (+) extraCostSum(detail) (+)
+                                                customCostSum(detail) (+) certificateCostSum(detail)) IF incomeSum(detail);
+                                                
+// -------------------------------------- Формирование задолженности ---------------------------------------------------
+
+CONSTRAINT supplier(UserInvoice userInvoice) AND NOT isSupplier(supplier(userInvoice))
+    CHECKED BY supplier[UserInvoice] MESSAGE 'Для накладной выбрана в качестве поставщика организация, не являющаяся поставщиком';
+CONSTRAINT customer(UserInvoice userInvoice) AND NOT isCompany(customer(userInvoice))
+    CHECKED BY customer[UserInvoice] MESSAGE 'Для накладной выбрана в качестве покупателя организация, не являющаяся компанией';
+
+CONSTRAINT filterInvoiceSupplier() AND NOT isSupplier(filterInvoiceSupplier())
+    CHECKED BY filterInvoiceSupplier[] MESSAGE 'Для фильтра в накладной выбрана в качестве поставщика организация, не являющаяся поставщиком';
+CONSTRAINT filterInvoiceCustomer() AND NOT isCompany(filterInvoiceCustomer())
+    CHECKED BY filterInvoiceCustomer[] MESSAGE 'Для фильтра в накладной выбрана в качестве покупателя организация, не являющаяся компанией';      
+CONSTRAINT filterInvoiceCustomerStock() AND NOT isCompany(filterInvoiceCustomerStock())
+    CHECKED BY filterInvoiceCustomerStock[] MESSAGE 'Для фильтра в накладной выбран в качестве склада покупателя склад, который не принадлежит компании';          
+    
+CONSTRAINT filterInvoiceSupplier() AND filterInvoiceSupplierStock() AND NOT in(filterInvoiceSupplier(), filterInvoiceSupplierStock())
+    CHECKED BY filterInvoiceSupplierStock[] MESSAGE 'Поставщик и склад поставщика в фильтре для накладной не имеют связи';
+CONSTRAINT filterInvoiceCustomer() AND filterInvoiceCustomerStock() AND NOT in(filterInvoiceCustomer(), filterInvoiceCustomerStock())
+    CHECKED BY filterInvoiceCustomerStock[] MESSAGE 'Покупатель и склад покупателя в фильтре для накладной не имеют связи';    
+
+//------------------------------ Автоматическое проставление свойств -----------------------------//
+
+@deriveDocumentLegalEntityDefaultStock(UserInvoice, supplier, userInvoice);
+@defineDocumentLegalEntityStockAccess(UserInvoice, customer, company, userInvoice);
+
+//------------------------------ Ввод в упаковках -----------------------------//
+
+@defineDocumentPack(invoice, i);
+packQuantity[Invoice.InvoiceDetail](InvoiceDetail detail) += packQuantity(detail);
+DESIGN userInvoice {
+    headerExtraParams {
+        NEW headerPack {
+            caption = 'Упаковка';
+            MOVE PROPERTY(showPack(i));
+        }
+    }
+}
+
+@defineOrderInvoicePack(showPack);
+
+@defineDocumentPackSku(userInvoice, sku, customerStock);
+@extendFormDocumentPackSku(userInvoice, userInvoice, i);
+
+//overChangeQuantityValueSkuUserInvoiceDetail(detail) += (detail) {
+//    IF  packBarcodeSku(skuUserInvoiceDetail(detail)) THEN {
+//        packQuantityUserInvoiceDetail(detail) <- quantityUserInvoiceDetail(detail)/amountPackUserInvoiceDetail(detail);
+//    }
+//}
+
+// -- Операция
+@deriveDocumentOperationProperty(UserInvoice, showPack);
+
+//------------------------------ Расширение формы -----------------------------//
+
+EXTEND FORM userInvoice
+
+    FILTERGROUP filter
+        FILTER 'С остатком ' prevCurrentBalance(ks, i) OR isCharge(ks) 'F10'
+        FILTER 'В документе ' quantityUserInvoiceDetail(ks, i) 'F9'
+    FILTERGROUP filter2
+        FILTER 'С поступлением ' countPurchaseSupplier(supplier(i), ks) 'F8'
+        FILTER 'В прайсе ' prevPriceA(priceListType(i, ks), ks, customerStock(i), supplier(i), dateTime(i)) 'F7'
+;
+EXTEND FORM userInvoice
+
+    FILTERGROUP filter3
+        FILTER 'С остатком ' prevCurrentBalance(b, i) 'F10' DEFAULT
+        FILTER 'В документе ' quantityUserInvoiceDetail(b, i) 'F9'
+        
+    FILTERGROUP filter4
+        FILTER 'С поступлением ' countPurchaseSupplier(supplier(i), sku(b)) 'F8'
+        FILTER 'В прайсе ' companyA(priceListType(i, b), b, customerStock(i), dateTime(i)) == supplier(i) 'F7'
+;
+
+// Резервы
+@extendFormDocumentSkuOrderLedger(invoice, userInvoice, i, customerStock);
+@extendFormDocumentSkuOrderLedgerAll(userInvoice, userInvoice, i);
+
+@extendFormDocumentBatchOrderLedger(userInvoice, userInvoice, i, customerStock);
+@extendFormDocumentBatchOrderLedgerAll(userInvoice, userInvoice, i);
+
+// --------------- Заполнение кода партии ----------------- //
+
+idBatch 'Код партии' = ABSTRACT STRING[100] (InvoiceDetail) CHARWIDTH 10;
+idBatch 'Код партии' = DATA STRING[100] (UserInvoiceDetail) CHARWIDTH 10;
+idBatch(UserInvoiceDetail detail) += idBatch(detail);
+
+@defineMovementIdBatch(, invoiceDetail, batch, customerStock, idBatch);
+@defineBalancesIdBatch(invoiceDetail, batch);
+@defineMovementIdBatch(, userInvoiceDetail, batch, customerStock, idBatch);
+@defineBalancesIdBatch(userInvoiceDetail, batch);
+
+backgroundBatch 'Цвет' (InvoiceDetail detail) = RGB(204, 204, 204) IF batch(detail);
+
+EXTEND FORM userInvoice
+    PROPERTIES(d) BACKGROUND backgroundBatch(d) READONLYIF batch(d) SHOWIF showBatch(i)
+                  idBatch AFTER nameBatch(d)
+;
+EXTEND FORM invoices
+    PROPERTIES(d) READONLY BACKGROUND backgroundBatch(d) SHOWIF showIDs()
+                  idBatch AFTER nameBatch(d)
+;
+
+// -------------------------------- Наименования для документов --------------------------- //
+
+documentNameSku 'Наименование для документов' = ABSTRACT ISTRING[255] (InvoiceDetail) CHARWIDTH 30;
+documentNameSku 'Наименование для документов' = DATA ISTRING[255] (UserInvoiceDetail) CHARWIDTH 30;
+documentNameSku(UserInvoiceDetail detail) += documentNameSku(detail);
+
+EXTEND FORM userInvoice
+    PROPERTIES(d) documentNameSku AFTER nameSku(d) SHOWIF useDocumentNameSku()
+;
+EXTEND FORM invoices
+    PROPERTIES(d) READONLY documentNameSku AFTER nameSku(d) SHOWIF useDocumentNameSku()
+;
+
+// --------------- Проведение по регистру закупок ------------- //
+
+@implementPurchaseLedger(Invoice, sku, customerStock);
+supplier (InvoiceDetail ledger) += supplier(ledger);
+supplierStock (InvoiceDetail ledger) += supplierStock(ledger);
+quantity[PurchaseLedger] (InvoiceDetail ledger) += quantity(ledger);
+VAT[PurchaseLedger] (InvoiceDetail ledger) += VAT(ledger);
+sum[PurchaseLedger] (InvoiceDetail ledger) += invoiceSum(ledger);
+sumVAT[PurchaseLedger] (InvoiceDetail ledger) += VATSum(ledger);
+price[PurchaseLedger] (InvoiceDetail ledger) += price(ledger);
+currency(InvoiceDetail ledger) += currency(ledger);
+skip[PurchaseLedger] (InvoiceDetail ledger) += skipPurchaseLedger(operation(ledger));
+
+// --------------- Проведение по регистру цен ------------- //
+skipChangeLedger 'Не изменять текущие цены' = ABSTRACT VALUE BOOLEAN(InvoiceDetail);
+dataSkipChangeLedger 'Не изменять текущие цены' = DATA BOOLEAN(InvoiceDetail);
+skipChangeLedger(InvoiceDetail d) += onlyPositivePriceLedger(operation(d)) AND NOT shipmentQuantity(d) > 0;
+skipChangeLedger(UserInvoiceDetail d) += dataSkipChangeLedger(d);
+
+EXTEND CLASS InvoiceDetail : PriceListLedger;
+
+overLedgerDateTime = ABSTRACT DATETIME (InvoiceDetail);
+fromDateTime (InvoiceDetail ledger) += OVERRIDE overLedgerDateTime(ledger), dateTime(ledger);
+
+isPosted[PriceListLedger](InvoiceDetail ledger) += isPosted(ledger);
+skip[PriceListLedger](InvoiceDetail ledger) += skipChangeLedger(ledger);
+
+sku[PriceListLedger] (InvoiceDetail ledger) += sku(ledger);
+
+operation[PriceListLedger] (InvoiceDetail ledger) += operation(ledger);
+
+description[PriceListLedger] (InvoiceDetail ledger) += description(ledger);
+
+company (InvoiceDetail ledger) += supplier(ledger);
+
+in (InvoiceDetail ledger, Stock stock) += customerStock(ledger) == stock;
+
+show[PriceListLedger] (InvoiceDetail ledger) + { show(ledger);};
+
+EXTEND CLASS SystemLedgerPriceListType { purchaseInvoiceStockPriceListType 'Закупки (последняя по складу)' }
+batch (SystemLedgerPriceListType type, Stock stock) += WHEN type == SystemLedgerPriceListType.purchaseInvoiceStockPriceListType AND isCompany(stock)
+                                               THEN TRUE; //priceBatchLedgerStock(stock); для закупки последняя по складу, всегда свои цены для складов
+in (InvoiceDetail ledger, SystemLedgerPriceListType type) += WHEN price(ledger) AND type == SystemLedgerPriceListType.purchaseInvoiceStockPriceListType THEN TRUE;
+price (InvoiceDetail ledger, SystemLedgerPriceListType type) += WHEN price(ledger) AND type == SystemLedgerPriceListType.purchaseInvoiceStockPriceListType THEN price(ledger);
+differentOrganizations(SystemLedgerPriceListType type) += WHEN type == SystemLedgerPriceListType.purchaseInvoiceStockPriceListType THEN TRUE;  
+
+// для товаров 
+purchaseInvoiceStockPriceB 'Цена закупки (последняя по складу)' (Sku sku, Stock stock, DATETIME dateTime) =
+    prevPriceB(SystemLedgerPriceListType.purchaseInvoiceStockPriceListType, sku, stock, dateTime);
+purchaseInvoiceStockPriceA 'Цена закупки (последняя по складу)' (Sku sku, Stock stock, DATETIME dateTime) =
+    prevPriceA(SystemLedgerPriceListType.purchaseInvoiceStockPriceListType, sku, stock, dateTime);
+
+//Учетные цены и суммы для партий
+purchaseInvoiceStockPriceB 'Цена поставщика (на утро)' (Batch batch, Stock stock, DATE date) =
+    prevPriceB(SystemLedgerPriceListType.purchaseInvoiceStockPriceListType, batch, stock, toDateTime(date));
+purchaseInvoiceStockPriceA 'Цена  поставщика (на вечер)' (Batch batch, Stock stock, DATE date) =
+    prevPriceA(SystemLedgerPriceListType.purchaseInvoiceStockPriceListType, batch, stock, toDateTime(sum(date,1)));
+
+purchaseInvoiceStockSumB 'Сумма поставщика (на утро)' (Batch batch, Stock stock, DATE date) =
+    balanceB(batch, stock, date) * purchaseInvoiceStockPriceB(batch, stock, date);
+purchaseInvoiceStockSumA 'Сумма поставщика (на вечер)' (Batch batch, Stock stock, DATE date) =
+    balanceA(batch, stock, date) * purchaseInvoiceStockPriceA(batch, stock, date);
+
+purchaseInvoiceStockSumBBatches 'Сумма поставщика (на утро)' (Stock stock, DATE date) =
+    GROUP
+    SUM purchaseInvoiceStockSumB(Batch batch, stock, date);
+purchaseInvoiceStockSumABatches 'Сумма поставщика (на вечер)' (Stock stock, DATE date) =
+    GROUP
+    SUM purchaseInvoiceStockSumA(Batch batch, stock, date);
+
+purchaseInvoiceStockSumBSkuBatch 'Сумма поставщика (на утро)' (group, Stock stock, DATE date) =
+    GROUP SUM purchaseInvoiceStockSumB(Batch batch, stock, date)
+    BY group(GroupType groupType, sku(batch));
+purchaseInvoiceStockSumRecBSkuBatch 'Сумма поставщика (на утро)' (Group group, Stock stock, DATE date) =
+    GROUP
+    SUM purchaseInvoiceStockSumB(Batch batch, stock, date) IF isParent(group, batch);
+
+purchaseInvoiceStockSumASkuBatch 'Сумма поставщика (на вечер)' (group, Stock stock, DATE date) =
+    GROUP SUM purchaseInvoiceStockSumA(Batch batch, stock, date)
+    BY group(GroupType groupType, sku(batch));
+purchaseInvoiceStockSumRecASkuBatch 'Сумма поставщика (на вечер)' (Group group, Stock stock, DATE date) =
+    GROUP
+    SUM purchaseInvoiceStockSumA(Batch batch, stock, date) IF isParent(group, batch);
+
+// ----------------- Текущие ---------------------- //
+
+currentPurchaseInvoiceStockPrice 'Цена поставщика' (Batch batch, Stock stock) =
+    prevPriceA(SystemLedgerPriceListType.purchaseInvoiceStockPriceListType, batch, stock, currentDateTime());
+currentPurchaseInvoiceStockSum 'Сумма поставщика' (Batch batch, Stock stock) =
+    currentBalance(batch, stock) * currentPurchaseInvoiceStockPrice(batch, stock);
+
+purchaseInvoiceStockPrice 'Цена поставщика' (Batch batch, Stock stock, DATETIME dateTime) =
+    prevPriceA(SystemLedgerPriceListType.purchaseInvoiceStockPriceListType, batch, stock, dateTime);
+    
+purchaseInvoiceStockPriceB 'Цена поставщика' (Batch batch, Stock stock, DATETIME dateTime) =
+    prevPriceB(SystemLedgerPriceListType.purchaseInvoiceStockPriceListType, batch, stock, dateTime);    
+purchaseInvoiceStockSumB 'Сумма поставщика' (Batch batch, Stock stock, DATETIME dateTime) =
+    balanceB(batch, stock, dateTime) * purchaseInvoiceStockPriceB(batch, stock, dateTime);
+
+purchaseInvoiceStockSumBSkuBatch 'Сумма поставщика (на утро)' (group, Stock stock, DATETIME dateTime) =
+    GROUP SUM purchaseInvoiceStockSumB(Batch batch, stock, dateTime)
+    BY group(GroupType groupType, sku(batch));
+purchaseInvoiceStockSumRecBSkuBatch 'Сумма поставщика (на утро)' (Group group, Stock stock, DATETIME dateTime) =
+    GROUP
+    SUM purchaseInvoiceStockSumB(Batch batch, stock, dateTime) IF isParent(group, batch);
+
+// Добавляем на форму остаток до
+balanceB 'Остаток (до)' (UserInvoiceDetail d) = prevBalanceB(sku(d), customerStock(d), dateTime(d));
+balanceB 'Остаток (до)' (InvoiceDetail d) = prevBalanceB(sku(d), customerStock(d), dateTime(d));
+EXTEND FORM userInvoice
+    PROPERTIES(d) READONLY balanceB 
+;
+EXTEND FORM invoices
+    PROPERTIES(d) READONLY balanceB BEFORE namePriceListType(d)
+;
+    
+//-- Курс обмена
+EXTEND CLASS SystemLedgerPriceListType { rateExchangeStockPriceListType 'Курс обмена (последний по складу)' }
+batch (SystemLedgerPriceListType type, Stock stock) += WHEN type == SystemLedgerPriceListType.rateExchangeStockPriceListType AND isCompany(stock)
+                                               THEN priceBatchLedger(stock);
+in (InvoiceDetail ledger, SystemLedgerPriceListType type) += WHEN isHomeCurrency(ledger) AND type == SystemLedgerPriceListType.rateExchangeStockPriceListType THEN TRUE;
+price (InvoiceDetail ledger, SystemLedgerPriceListType type) += WHEN isHomeCurrency(ledger) AND type == SystemLedgerPriceListType.rateExchangeStockPriceListType THEN NUMERIC[16,4](rateExchange(ledger));
+
+NAVIGATOR {
+    purchasePurchaseNavigator {
+        NEW invoices;
+    }
+}
+
+//-- Запрет на изменение документа другим пользователем
+@defineOperationChangesDocument(invoice, UserInvoice, preventChangesDocument, created);
+
+overShowEdit (Invoice i) += showEditDeleteUser(i) AND isOpened(i) AND NOT skipShowEdit(i);
+overShowDelete (UserInvoice i) += showEditDeleteUser(i) AND isUserOpened(i) AND NOT skipShowDelete(i); 
+
+skipClose (UserInvoice i) += WHEN preventCloseDocument(currentUser(), operation(i)) THEN TRUE;
+
+dateBanBarcode 'Дата запрета приемки накладных без штрихкодов'  = DATA DATE (Stock); 
+dateBanValueVAT 'Дата запрета приемки накладных без ставки НДС'  = DATA DATE (Stock); 
+
+EXTEND FORM options
+    PROPERTIES(s) dateBanBarcode, dateBanValueVAT      
+;
+
+CONSTRAINT  isPosted(InvoiceDetail d) AND isItem(sku(d)) AND 
+    date(d) >= dateBanValueVAT(customerStock(d)) AND NOT valueVAT(d)
+        MESSAGE 'Для строки накладной (закупка) должна быть задана ставка входного НДС';   
+
+
+banBarcode(d) = ABSTRACT VALUE BOOLEAN (InvoiceDetail);
+CONSTRAINT  isPosted(InvoiceDetail d) AND isItem(sku(d)) AND NOT banBarcode(d) AND
+    date(d) >= dateBanBarcode(customerStock(d)) AND NOT idBarcodeSku(d)
+        MESSAGE 'Для строки накладной (закупка) должен быть задан штрихкод';   
+                
+CONSTRAINT (SET(isPosted(UserInvoice i)) OR DROPPED(contractSku[Invoice](i)) OR CHANGED(operation(i))) AND 
+           isPosted(i) AND isContract(operation(i)) AND NOT contractSku[Invoice](i) 
+    MESSAGE 'Для накладной (закупка) обязан быть задан договор';   
+    
+disableShowBatch(Invoice i) += disableShowBatch(operation(i));    
+    
+CONSTRAINT isPosted(UserInvoiceDetail d) AND isPrice(operation(d)) AND NOT price(d)
+    MESSAGE 'Для строки накладная (закупка) должна быть задана цена'; 
+    
+CONSTRAINT isPosted(UserInvoiceDetail d) AND isPurchaseBatch(operation(d)) AND sku(d) AND NOT skipFillBatch(d) AND NOT batch(d) 
+    MESSAGE 'Для строки накладной (закупка) должна быть задана партия'; 
+
+skipNumberCheck = ABSTRACT BOOLEAN (Invoice);    
+    
+CONSTRAINT isPosted(Invoice i) AND isCharLength(operation(i)) AND NOT (length(number(i)) == 7 AND onlyDigits(number(i))) AND NOT skipNumberCheck(i)
+    MESSAGE 'У накладной (закупка) номер должен состоять из семи цифр';
+    
+CONSTRAINT isPosted(UserInvoiceDetail d) AND isPurchaseValueVAT(operation(d)) AND sku(d) AND NOT valueVAT(d) 
+    MESSAGE 'Для строки накладной (закупка) должна быть задана ставка НДС';
+    
+CONSTRAINT  isPosted(UserInvoiceDetail d) AND abs(invoiceSum(d) (-) sum(d) (-) VATSum(d)) > invoiceSumDeviation(operation(d)) 
+        AND (CHANGED(sum(d)) OR CHANGED (valueVAT(d)) OR CHANGED (invoiceSum(d)) OR CHANGED (isPosted(d))) 
+        MESSAGE 'Отклонение Суммы с НДС превышает допустимое';
+
+CONSTRAINT  isPosted(UserInvoiceDetail d) AND abs(sum(d) (-) (OVERRIDE quantity(d), 0.0) * (OVERRIDE price(d), 0.0)) > invoiceSumDeviation(operation(d)) 
+        AND (CHANGED(sum(d)) OR CHANGED (quantity(d)) OR CHANGED (price(d)) OR CHANGED (isPosted(d))) 
+        MESSAGE 'Отклонение Суммы превышает допустимое';
+
+CONSTRAINT (SET(isPosted(UserInvoice i)) OR DROPPED(series(i))) AND isSeriesInvoices(operation(i)) AND isPosted(i) AND NOT series(i) AND NOT skipNumberCheck(i)
+        MESSAGE 'Для накладной должна быть задана серия';
+
+@defineMergeDocumentDetails(invoice, userInvoice, i);
+
+@defineOperationProperty(detailsFillCheck, 'Должны быть строки у документа', BOOLEAN, constraintContainer);
+
+CONSTRAINT (SET (isPosted(UserInvoice doc)) OR DROPPED (countUserInvoiceDetail(doc))) AND isPosted(doc) AND detailsFillCheck(operation(doc)) AND NOT countUserInvoiceDetail(doc)
+    MESSAGE 'Для текущей операции обязательно наличие строк спецификации';
+
+CONSTRAINT noFractQuantity() AND (CHANGED (sku(UserInvoiceDetail d)) OR CHANGED (quantity(d)))
+    AND noDivisibleUOM(UOM(sku(d))) AND INTEGER(quantity(d)) != quantity(d)
+    MESSAGE 'Количество должно быть целым';

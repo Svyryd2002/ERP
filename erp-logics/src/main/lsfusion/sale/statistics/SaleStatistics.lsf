@@ -1,0 +1,1695 @@
+MODULE SaleStatistics;
+
+REQUIRE System, Utils, Historizable, Stock, LegalEntity, SaleLedger, Sale, Integration, CountryDefault;
+
+NAMESPACE Sale;
+
+// ----------------------------------- Статистический классификатор ------------------------------------------ //
+CLASS StatisticGroupType 'Тип классификатора статистических групп' : GroupType;
+TABLE statisticGroupType (StatisticGroupType);
+
+country = DATA Country (StatisticGroupType);
+nameCountry 'Страна' (StatisticGroupType type)= name(country(type)) IN base;
+
+name 'Наименование' = DATA ISTRING[100](StatisticGroupType);
+
+id 'Идентификатор' = DATA STRING[20] (StatisticGroupType) CHARWIDTH 3;
+
+statisticGroupTypeId (string1) = GROUP AGGR StatisticGroupType type WHERE type IS StatisticGroupType
+    BY id(type);
+
+FORM statisticGroupType 'Тип классификатора статистических групп'
+    OBJECTS t = StatisticGroupType PANEL
+    PROPERTIES(t) name, id, nameCountry
+    EDIT StatisticGroupType OBJECT t
+;
+
+FORM dialogStatisticGroupType 'Тип статистической группы'
+    OBJECTS t = StatisticGroupType
+    PROPERTIES(t) READONLY name, id, nameCountry
+    LIST StatisticGroupType OBJECT t
+;
+
+FORM statisticGroupTypes 'Типы статистических групп'
+    OBJECTS t = StatisticGroupType
+    PROPERTIES(t) READONLY name, id, nameCountry
+    PROPERTIES(t) NEWSESSION NEW, EDIT, DELETE 
+;
+
+defaultStatisticGroupType = DATA StatisticGroupType();
+nameDefaultStatisticGroupType 'Тип статистического классификатора по умолчанию' () = name(defaultStatisticGroupType());
+EXTEND FORM options
+    PROPERTIES nameDefaultStatisticGroupType();
+    
+DESIGN options{
+    sale{
+        MOVE PROPERTY (nameDefaultStatisticGroupType());
+    }
+}
+
+CLASS StatisticGroup 'Статистическая группа': Group;
+TABLE statisticGroup(StatisticGroup);
+
+name 'Наименование' = DATA ISTRING[250](StatisticGroup) CHARWIDTH 30;
+
+CLASS GroupStatic 'Ед. изм.' {
+    statisticLiter 'Литр',
+    statisticThing 'Штука',
+    statisticPounds 'Килограмм',
+    statisticSum 'Валюта',
+    statisticLinearMeters 'Пог. м',
+    statisticPair 'Пара',
+    statisticConditionalPiece 'Усл. кус.',
+    statisticSquareMeters 'Квадратный м',
+    statisticCubicMeters 'Кубический м'
+}
+FORM groupStaticsDialog 'Ед. изм. статистики'
+    OBJECTS g = GroupStatic
+    PROPERTIES(g) READONLY staticCaption
+    LIST GroupStatic OBJECT g
+;
+
+TABLE groupStaticUOM (GroupStatic, UOM);
+factor 'Коэффициент перевода' = DATA NUMERIC[14,3] (GroupStatic, UOM);
+
+FORM groupStatics 'Конвертация статистических ед. изм.'
+    OBJECTS g=GroupStatic PANEL
+    PROPERTIES(g) SELECTOR staticCaption
+
+    OBJECTS u=UOM
+    PROPERTIES   name(u) READONLY, shortName(u) READONLY, factor(g,u)
+
+    FILTERGROUP batch
+        FILTER 'Ед. изм. с коэфф.' factor(g,u) 'F11'
+;
+
+TABLE statisticGroupStatisticGroup(StatisticGroup, StatisticGroup);
+@defineHierarchy(statisticGroup);
+
+groupType = DATA StatisticGroupType (StatisticGroup) AUTOSET NONULL DELETE;
+nameGroupType 'Тип классификатора' (StatisticGroup group) = name(groupType(group));
+countStatisticGroups 'Ко-во групп' (type) = GROUP SUM 1 BY groupType(StatisticGroup g);
+country = country(groupType(StatisticGroup group));
+nameCountry 'Страна' (StatisticGroup statisticGroup)= name(country(statisticGroup)) IN base;
+
+unitMeasure 'Ед. изм. ИД' (statisticGroup) = DATA GroupStatic (StatisticGroup);
+nameUOM 'Ед. изм.' (StatisticGroup statisticGroup) = staticCaption(unitMeasure(statisticGroup)) CHARWIDTH 15 NOFLEX;
+
+dataNameReportUOM 'Ед. изм. для отчёта' = DATA ISTRING[100](StatisticGroup);
+nameReportUOM 'Ед. изм. для отчёта' (StatisticGroup statisticGroup) = OVERRIDE dataNameReportUOM(statisticGroup), nameUOM(statisticGroup) CHARWIDTH 15 NOFLEX; 
+
+sid 'Код группы' (statisticGroup) = DATA BPSTRING[12] (StatisticGroup)  CHARWIDTH 12 NOFLEX;
+canonicalNumber 'Канонический код' (StatisticGroup statisticGroup) = STRING[255](
+                           (GROUP CONCAT sid(StatisticGroup parent), ' / ' ORDER DESC level(statisticGroup, parent)))
+                           CHARWIDTH 50 MATERIALIZED;
+
+canonicalNumberName 'Канонический код-название' (StatisticGroup statisticGroup) = CONCAT ' / ', canonicalNumber(statisticGroup), name(statisticGroup) CHARWIDTH 30;
+
+groupIdTypeIdGroup (idType, sid) = GROUP AGGR StatisticGroup group WHERE group IS StatisticGroup
+    BY id(groupType(group)), sid(group);
+
+sidParent 'Код родительского объекта' (StatisticGroup statisticGroup) = sid(parent(statisticGroup));
+
+conversionFactor 'Коэффициент перевода' (statisticGroup) = DATA NUMERIC[14,5] (StatisticGroup);
+
+id(StatisticGroup g) += STRING[100](sid(g)) IF g IS StatisticGroup; 
+
+sort = OVERRIDE lpad(STRING[250](sid(StatisticGroup g)), 20, '0'), name(g);  
+
+orderSort 'Порядок (внутри группы)' (StatisticGroup g) = PARTITION SUM 1 ORDER sort(g) BY groupType(g), parent(g);
+canonicalOrderSort 'Порядок (полный)' (StatisticGroup g) = STRING[250]((GROUP CONCAT lpad(STRING[3](orderSort(StatisticGroup parent)), 3, '0') , '.' ORDER DESC level(g, parent))) MATERIALIZED;
+nameLevel4 'Наименование (со сдвигом)' (StatisticGroup g) = STRING[100](repeat('    ', INTEGER(level(g))-1)) + name(g) MATERIALIZED;
+
+
+
+FORM statisticGroup 'Статистическая группа'
+    OBJECTS g=StatisticGroup PANEL
+    PROPERTIES(g)   nameGroupType, nameStat=name, nameParent, sidParent,
+                    sid, nameUOM,conversionFactor
+
+    EDIT StatisticGroup OBJECT g
+;
+DESIGN statisticGroup {
+        GROUP(,g) {
+            lines = 3;
+        }
+    MOVE TOOLBARBOX;
+}
+
+add 'Добавить'(StatisticGroup group, StatisticGroupType type)  { 
+	NEWSESSION {
+	    NEW g = StatisticGroup {
+	        parent(g) <- group;
+	        groupType(g) <- type;
+	        SHOW statisticGroup OBJECTS g = g DOCKED NOCANCEL;
+	    }
+	}
+} TOOLBAR IMAGE 'add.png' CHANGEKEY 'INSERT';
+
+add 'Добавить' (StatisticGroup group) { add(group, groupType(group)); } TOOLBAR IMAGE 'add.png' CHANGEKEY 'INSERT';
+
+TABLE statisticGroupTypeSku (StatisticGroupType, Sku);
+statistic = ABSTRACT StatisticGroup (StatisticGroupType, Sku) MATERIALIZED;
+name 'Статистическая группа' = name(statistic(StatisticGroupType type, Sku sku));
+
+TABLE statisticGroupSku(StatisticGroup, Sku);
+isParent (StatisticGroup group, Sku sku) = isParent(statistic(groupType(group),sku), group) MATERIALIZED;
+isParentLeaf (StatisticGroup group, Sku sku) = isParentLeaf(statistic(groupType(group),sku), group) MATERIALIZED;
+parent (StatisticGroupType type, Sku sku) = parent(statistic(type,sku)) MATERIALIZED;
+
+resident 'Отечественный производитель' =  DATA BOOLEAN (Country, Country);
+resident (StatisticGroup group, Sku sku) = resident(country(groupType(group)), country(sku)) AND isParent(group, sku) MATERIALIZED;
+showAdd = StatisticGroupType t IS StatisticGroupType AND NOT (countStatisticGroups(t));
+
+FORM statisticGroups 'Статистические группы'
+
+    OBJECTS ss=Country PANEL
+    PROPERTIES(ss) SELECTOR name
+
+    OBJECTS c=StatisticGroupType PANEL
+    PROPERTIES(c) SELECTOR name
+    FILTERS country(c) == ss
+
+    TREE treeGroups g=StatisticGroup PARENT parent(g)
+    PROPERTIES READONLY name(g), sid(g)
+    PROPERTIES(g,c)       add SHOWIF countStatisticGroups(c)
+    PROPERTIES(g) NEWSESSION EDIT, NEW SHOWIF showAdd(c)
+    ORDERS sid(g)
+
+    OBJECTS cg=StatisticGroup
+    PROPERTIES(cg)     READONLYIF isReadonly() canonicalNumberName, sid, nameUOM, nameReportUOM,
+                       conversionFactor
+    PROPERTIES(cg)     NEWSESSION DELETE 
+
+    FILTERS groupType(g) == c,
+            groupType(cg) == c
+
+    OBJECTS s = Country
+
+    PROPERTIES(s) READONLY name, nameOrigin, sid, sidOrigin2, sidOrigin3,
+                           nameCurrency, nameLanguage
+    PROPERTIES(ss,s) resident
+    FILTERGROUP filter
+        FILTER 'Страны явл. отечественными' resident(ss, s) 'F11' DEFAULT
+
+    FILTERGROUP filters
+        FILTER 'Все листья' isParentLeaf(cg, g) 'F10' DEFAULT
+        FILTER 'Всех потомков' isParent(cg, g) 'F9'
+        FILTER 'Только непосредственных потомков' parent(cg) == g 'F8'
+        
+    EVENTS 
+        ON INIT { SEEK statisticGroups.c = defaultStatisticGroupType();}
+;
+
+DESIGN statisticGroups {
+    BOX {
+        NEW header {
+            horizontal = TRUE;
+            MOVE BOX(ss);
+            MOVE BOX(c);
+        }
+        NEW specificationBox {
+            tabbed = TRUE;
+            fill = 1;
+            NEW topContainer{
+                caption = 'Статистические группы';
+                horizontal = TRUE;
+                fill = 1;
+                MOVE BOX(TREE treeGroups);
+                MOVE BOX(cg){fill = 4;}
+            }
+            MOVE BOX(s) {caption = 'Страны являющиеся отечественными';}
+        }
+    }
+    MOVE TOOLBARBOX;
+}
+@extendFormEditable(statisticGroups);
+FORM statisticGroupDialog 'Статистические группы'
+    OBJECTS c=StatisticGroupType PANEL
+    PROPERTIES(c) SELECTOR name
+
+    TREE treeGroups g=StatisticGroup PARENT parent(g)
+    PROPERTIES(g) READONLY name, nameUOM, sid, canonicalNumber
+    FILTERS groupType(g) == c
+    ORDERS canonicalNumber(g)
+    
+    OBJECTS s = StatisticGroup
+    PROPERTIES(s) READONLY name, nameUOM, sid, canonicalNumber 
+    FILTERS isParent(s,g)
+    ORDERS canonicalNumber(s)
+    
+    LIST StatisticGroup OBJECT s
+;
+DESIGN statisticGroupDialog {
+    BOX {
+        size = (1024, 768);
+        OBJECTS {
+            NEW top {
+                fill = 1;
+                horizontal = TRUE;
+                MOVE BOX(TREE treeGroups);
+                MOVE BOX(s){fill = 2;}
+            }
+        }
+    }
+}
+
+//---------------------------------------------- Отображение в форме товаров -------------------------------------//
+
+parent (StatisticGroup statisticGroup) += parent(statisticGroup);
+name (StatisticGroup statisticGroup) += name(statisticGroup);
+name (StatisticGroupType statisticGroupType) += name (statisticGroupType);
+groupType (StatisticGroup statisticGroup) += groupType (statisticGroup);
+group (StatisticGroupType statisticGroupType, Sku sku) += WHEN statisticGroupType IS StatisticGroupType AND sku IS Sku THEN statistic (statisticGroupType, sku);
+
+
+skipStatistic 'Исключить из розн. статистики' = ABSTRACT VALUE BOOLEAN (SaleLedger) MATERIALIZED;
+
+overVolumeSaleStatistics = ABSTRACT NUMERIC[9,3] (Sku);
+volumeSaleStatistics (Sku s) = OVERRIDE overVolumeSaleStatistics(s), volume(s);
+
+quantitySoldStatistic(sku, stock, DATE dateFrom, DATE dateTo) = GROUP SUM quantity(SaleLedger ledger) 
+    IF active(ledger) AND NOT skipStatistic(ledger) AND date(ledger) >= dateFrom AND date(ledger) <= dateTo
+        BY sku(ledger), stock(ledger);
+quantitySoldStatistic(sku, stock, DATE date) = GROUP SUM quantity(SaleLedger ledger) 
+    IF active(ledger) AND NOT skipStatistic(ledger) AND date(ledger) == date
+        BY sku(ledger), stock(ledger);
+sumSoldStatistic(sku, stock, DATE dateFrom, DATE dateTo) = GROUP SUM sum(SaleLedger ledger) 
+    IF active(ledger) AND NOT skipStatistic(ledger) AND date(ledger) >= dateFrom AND date(ledger) <= dateTo
+        BY sku(ledger), stock(ledger);
+sumSoldStatistic(sku, stock, DATE date) = GROUP SUM sum(SaleLedger ledger) 
+    IF active(ledger) AND NOT skipStatistic(ledger) AND date(ledger) == date 
+    BY sku(ledger), stock(ledger);
+        
+netWeightSoldStatistic 'Вес проданного товара, кг' (Sku sku, Stock stock, DATE dateFrom, DATE dateTo) =
+    quantitySoldStatistic(sku, stock, dateFrom, dateTo) * netWeight(sku);
+volumeSoldStatistic 'Объем проданного товара, л' (Sku sku, Stock stock, DATE dateFrom, DATE dateTo) =
+    quantitySoldStatistic(sku, stock, dateFrom, dateTo) * volumeSaleStatistics(sku);
+
+//---------------------------------------------- Предподсчет ---------------------------------------------//
+useCalcData 'Использовать заранее рассчитанные данные' = DATA BOOLEAN () COMPLEX;
+EXTEND FORM options
+    PROPERTIES() useCalcData
+;
+
+DESIGN options {
+    pane {        
+        NEW statistics {
+            caption = 'Статистика';
+            MOVE PROPERTY(useCalcData());   
+        }
+    }
+}
+
+TABLE statisticGroupStockDate (StatisticGroup, Stock, DATE);
+
+calcQuantitySoldBy 'Продано, шт' = DATA NUMERIC[64,33] (StatisticGroup, Stock, DATE);
+calcNetWeightSoldBy 'Продано, кг' = DATA NUMERIC[41,19] (StatisticGroup, Stock, DATE);
+calcVolumeSoldBy 'Продано, л' = DATA NUMERIC[39,17] (StatisticGroup, Stock, DATE);
+calcRetailSumSoldBy 'Продано, сум.' = DATA NUMERIC[32,13] (StatisticGroup, Stock, DATE);
+
+calcQuantitySoldResidentBy 'Продано, шт' = DATA NUMERIC[64,33] (StatisticGroup, Stock, DATE);
+calcNetWeightSoldResidentBy 'Продано, кг' = DATA NUMERIC[41,19] (StatisticGroup, Stock, DATE);
+calcVolumeSoldResidentBy 'Продано, л' = DATA NUMERIC[39,17] (StatisticGroup, Stock, DATE);
+calcRetailSumSoldResidentBy 'Продано, сум.' = DATA NUMERIC[32,13] (StatisticGroup, Stock, DATE);
+
+calcBalanceABy 'Остаток на конец' = DATA NUMERIC[64,33] (StatisticGroup, Stock, DATE);
+calcNetWeightABy 'Вес на конец, кг' = DATA NUMERIC[41,19] (StatisticGroup, Stock, DATE);
+calcVolumeABy 'Объем на конец, л' = DATA NUMERIC[39,17] (StatisticGroup, Stock, DATE);
+calcRetailSumABy 'Сумма на конец, сум.' = DATA NUMERIC[32,13] (StatisticGroup, Stock, DATE);
+
+calcBalanceResidentABy 'Остаток на конец' = DATA NUMERIC[64,33] (StatisticGroup, Stock, DATE);
+calcNetWeightResidentABy 'Вес на конец, кг' = DATA NUMERIC[41,19] (StatisticGroup, Stock, DATE);
+calcVolumeResidentABy 'Объем на конец, л' = DATA NUMERIC[39,17] (StatisticGroup, Stock, DATE);
+calcRetailSumResidentABy 'Сумма на конец, сум.' = DATA NUMERIC[32,13] (StatisticGroup, Stock, DATE);
+
+calcTotalSumSoldBy 'Продано, руб.' = DATA NUMERIC[18,4] (StatisticGroup, Stock, DATE);
+calcTotalSumResidentSoldBy 'В т.ч.отеч., руб.' = DATA NUMERIC[18,4] (StatisticGroup, Stock, DATE);
+calcSumBalanceABy 'Сумма остатка на конец, руб.' = DATA NUMERIC[18,4] (StatisticGroup, Stock, DATE);
+calcSumResidentBalanceABy 'В т.ч.отеч., руб.' = DATA NUMERIC[18,4] (StatisticGroup, Stock, DATE);
+
+balanceSku = DATA LOCAL NUMERIC[16,5] (Sku, Stock);
+sumSku = DATA LOCAL NUMERIC[18,4] (Sku, Stock);
+
+//---------------------------------------------- Формы стат. отчетов -------------------------------------//
+
+//  12 ТОРГ ПРОДАЖИ
+
+//netWeightSold 'Вес проданного товара, кг' (Sku sku, Stock stock, DATE dateFrom, DATE dateTo) =
+//    quantitySold(sku, stock, dateFrom, dateTo) * netWeight(sku);
+//volumeSold 'Объем проданного товара, л' (Sku sku, Stock stock, DATE dateFrom, DATE dateTo) =
+//    quantitySold(sku, stock, dateFrom, dateTo) * volume(sku);
+// sumSoldSkuStockDateFromTo 'Продано, сумма' (sku, stock, dateFrom, dateTo)   - рубли
+//quantitySoldSkuStockDateFromTo (sku, stock, dateFrom, dateTo)                      - шт.
+
+                            //с коэффициентом пересчета за период//
+//всего
+overFactor = ABSTRACT NUMERIC[14,3] (GroupStatic, Sku);
+
+factor = (NUMERIC[20,8](OVERRIDE overFactor(unitMeasure(StatisticGroup group), Sku sku), 1.0) /
+    (OVERRIDE factor(unitMeasure(group), UOM(sku)), 1 IF group IS StatisticGroup AND sku IS Sku)) IF
+    isParent(group, sku) MATERIALIZED;
+
+quantitySoldBy 'Продано, шт' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcQuantitySoldBy(group, stock, DATE date) IF date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM quantitySoldStatistic (Sku sku, stock, dateFrom, dateTo) * factor(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightSoldBy 'Продано, кг' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcNetWeightSoldBy(group, stock, DATE date) IF date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM netWeightSoldStatistic (Sku sku, stock, dateFrom, dateTo) IF isParent(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeSoldBy 'Продано, л' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcVolumeSoldBy(group, stock, DATE date) IF date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM volumeSoldStatistic (Sku sku, stock, dateFrom, dateTo) IF isParent(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumSoldBy 'Продано, сум.' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcRetailSumSoldBy(group, stock, DATE date) IF date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM sumSoldStatistic (Sku sku, stock, dateFrom, dateTo) IF isParent(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+//отечеств. пр-ва
+quantitySoldResidentBy 'Продано, шт' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcQuantitySoldResidentBy(group, stock, DATE date) IF date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM quantitySoldStatistic (Sku sku, stock, dateFrom, dateTo) * factor(group, sku) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightSoldResidentBy 'Продано, кг' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcNetWeightSoldResidentBy(group, stock, DATE date) IF date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM netWeightSoldStatistic (Sku sku, stock, dateFrom, dateTo) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeSoldResidentBy 'Продано, л' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcVolumeSoldResidentBy(group, stock, DATE date) IF date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM volumeSoldStatistic (Sku sku, stock, dateFrom, dateTo) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumSoldResidentBy 'Продано, сум.' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcRetailSumSoldResidentBy(group, stock, DATE date) IF date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM sumSoldStatistic (Sku sku, stock, dateFrom, dateTo) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+//-- на конец
+netWeightBalanceALedger 'Вес товара на конец , кг' (Sku sku, Stock stock, DATE date) =
+    balanceA (sku, stock, date) * netWeight(sku);
+volumeBalanceALedger 'Объем товара на конец , л' (Sku sku, Stock stock, DATE date) =
+    balanceA (sku, stock, date) * volumeSaleStatistics(sku);
+
+//-- на начало
+netWeightBalanceBLedger 'Вес товара на начало , кг' (Sku sku, Stock stock, DATE date) =
+    balanceB (sku, stock, date) * netWeight(sku);
+volumeBalanceBLedger 'Объем товара на начало , л' (Sku sku, Stock stock, DATE date) =
+    balanceB (sku, stock, date) * volumeSaleStatistics(sku);
+    
+//sumASkuStockDate (sku, stock, dateTo) -  сумма на конец
+
+//retailSumBalanceASkuLedgerDate 'Сумма товара на конец , сум.' (sku, stock, dateTo) =
+//    retailPriceASkuStockDate (sku, stock, dateTo) * balanceASkuStockDate(sku, stock, dateTo);
+//balanceASkuStockDate (sku, stock, dateTo)    - шт.
+
+                                   //с коэффициентом пересчета на конец//
+// всего
+balanceABy 'Остаток на конец' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcBalanceABy(group, stock, date)
+    ELSE (GROUP
+        SUM balanceA (Sku sku, stock, date) * factor(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightABy 'Вес на конец, кг' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcNetWeightABy(group, stock, date)
+    ELSE (GROUP
+        SUM netWeightBalanceALedger (Sku sku, stock, date) IF isParent(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeABy 'Объем на конец, л' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcVolumeABy(group, stock, date)
+    ELSE (GROUP
+        SUM volumeBalanceALedger (Sku sku, stock, date) IF isParent(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumABy 'Сумма на конец, сум.' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcRetailSumABy(group, stock, date)
+    ELSE (GROUP
+        SUM sumA (Sku sku, stock, date) IF isParent(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+        
+// отечеств. пр-ва
+balanceResidentABy 'Остаток на конец' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcBalanceResidentABy(group, stock, date)
+    ELSE (GROUP
+        SUM balanceA (Sku sku, stock, date) * factor(group, sku) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightResidentABy 'Вес на конец, кг' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcNetWeightResidentABy(group, stock, date)
+    ELSE (GROUP
+        SUM netWeightBalanceALedger (Sku sku, stock, date) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeResidentABy 'Объем на конец, л' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcVolumeResidentABy(group, stock, date)
+    ELSE (GROUP
+        SUM volumeBalanceALedger (Sku sku, stock, date) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumResidentABy 'Сумма на конец, сум.' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcRetailSumResidentABy(group, stock, date)
+    ELSE (GROUP
+        SUM sumA (Sku sku, stock, date) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+        
+                                   //с коэффициентом пересчета на начало//
+// всего
+balanceBBy 'Остаток на начало' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcBalanceABy(group, stock, sum(date,-1))
+    ELSE (GROUP
+        SUM balanceB (Sku sku, stock, date) * factor(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightBBy 'Вес на начало, кг' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcNetWeightABy(group, stock, sum(date,-1))
+    ELSE (GROUP
+        SUM netWeightBalanceBLedger (Sku sku, stock, date) IF isParent(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeBBy 'Объем на начало, л' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcVolumeABy(group, stock, sum(date,-1))
+    ELSE (GROUP
+        SUM volumeBalanceBLedger (Sku sku, stock, date) IF isParent(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumBBy 'Сумма на начало, сум.' (StatisticGroup group, Stock stock, DATE date)=
+     IF useCalcData() THEN calcRetailSumABy(group, stock, sum(date,-1))
+     ELSE (GROUP
+        SUM sumB (Sku sku, stock, date) IF isParent(group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+                  
+
+// отечеств. пр-ва
+balanceResidentBBy 'Остаток на начало' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcBalanceResidentABy(group, stock, sum(date,-1))
+    ELSE (GROUP
+        SUM balanceB (Sku sku, stock, date) * factor(group, sku) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightResidentBBy 'Вес на начало, кг' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcNetWeightResidentABy(group, stock, sum(date,-1))
+    ELSE (GROUP
+        SUM netWeightBalanceBLedger (Sku sku, stock, date) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeResidentBBy 'Объем на начало, л' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcVolumeResidentABy(group, stock, sum(date,-1))
+    ELSE (GROUP
+        SUM volumeBalanceBLedger (Sku sku, stock, date) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumResidentBBy 'Сумма на начало, сум.' (StatisticGroup group, Stock stock, DATE date)=
+    IF useCalcData() THEN calcRetailSumResidentABy(group, stock, sum(date,-1))
+    ELSE (GROUP
+        SUM sumB (Sku sku, stock, date) IF resident (group, sku))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+
+valueBy 'Продано' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN quantitySoldBy(group, stock, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightSoldBy(group, stock, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeSoldBy(group, stock, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumSoldBy(group, stock, dateFrom, dateTo)
+        ELSE 0 IF group IS StatisticGroup AND stock IS Stock
+    ;
+valueResidentBy 'Продано, бел. пр-ва' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN quantitySoldResidentBy(group, stock, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightSoldResidentBy(group, stock, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeSoldResidentBy(group, stock, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumSoldResidentBy(group, stock, dateFrom, dateTo)
+        ELSE 0 IF group IS StatisticGroup AND stock IS Stock
+    ;
+
+valueByTo 'Остаток на конец' (StatisticGroup group, Stock stock, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN balanceABy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightABy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeABy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumABy(group, stock, date)
+        ELSE 0 IF group IS StatisticGroup AND stock IS Stock AND date IS DATE
+    ;
+valueResidentByTo 'Остаток на конец, бел. пр-ва' (StatisticGroup group, Stock stock, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN balanceResidentABy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightResidentABy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeResidentABy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumResidentABy(group, stock, date)
+        ELSE 0 IF group IS StatisticGroup AND stock IS Stock AND date IS DATE
+    ;
+
+
+                ///////////////--------по регионам и компании----------/////////////////
+
+skipSale = DATA LOCAL BOOLEAN (Stock);
+
+                           //c коэффициентом пересчета за период//
+// всего
+quantitySoldBy 'Продано, шт' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM quantitySoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) * factor(group, sku) IF NOT skipSale(stock)
+        BY legalEntity(stock), region(stock)]
+            (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+netWeightSoldBy 'Продано, кг' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM netWeightSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku)  AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+volumeSoldBy 'Продано, л' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM volumeSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+retailSumSoldBy 'Продано, руб.' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+// отечест. производствава
+quantitySoldResidentBy 'Продано, шт' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM quantitySoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) * factor(group, sku) IF resident (group, sku) AND NOT skipSale(stock)
+        BY legalEntity(stock), region(stock)]
+            (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+netWeightSoldResidentBy 'Продано, кг' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM netWeightSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+volumeSoldResidentBy 'Продано, л' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM volumeSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+retailSumSoldResidentBy 'Продано, руб.' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+                             //с коэффициентом пересчета на коцен//
+// всего
+balanceABy 'Остаток на конец' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE date)=
+    [ GROUP SUM balanceA (Sku sku, Stock stock, date) * factor(group, sku) IF NOT skipSale(stock)
+        BY legalEntity(stock), region(stock)]
+            (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+netWeightABy 'Вес на конец, кг' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE date)=
+    [ GROUP SUM netWeightBalanceALedger (Sku sku, Stock stock, date) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+volumeABy 'Объем на конец, л' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE date)=
+    [ GROUP SUM volumeBalanceALedger (Sku sku, Stock stock, date) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+retailSumABy 'Сумма на конец, руб' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE date)=
+    [ GROUP SUM sumA (Sku sku, Stock stock, date) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+// белорусского производства
+balanceResidentABy 'Остаток на конец' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE date)=
+    [ GROUP SUM balanceA (Sku sku, Stock stock, date) * factor(group, sku) IF resident (group, sku) AND NOT skipSale(stock)
+        BY legalEntity(stock), region(stock)]
+            (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+netWeightResidentABy 'Вес на конец, кг' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE date)=
+    [ GROUP SUM netWeightBalanceALedger (Sku sku, Stock stock, date) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+volumeResidentABy 'Объем на конец, л' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE date)=
+    [ GROUP SUM volumeBalanceALedger (Sku sku, Stock stock, date) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+retailSumResidentABy 'Сумма на конец, руб' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE date)=
+    [ GROUP SUM sumA (Sku sku, Stock stock, date) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock)]
+        (legalEntity, region) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+valueBy 'Продано всего' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE dateFrom, DATE dateTo) =
+    CASE
+        WHEN (unitMeasure(group) == GroupStatic.statisticThing OR
+              unitMeasure(group) == GroupStatic.statisticLinearMeters OR
+              unitMeasure(group) == GroupStatic.statisticPair OR
+              unitMeasure(group) == GroupStatic.statisticConditionalPiece OR
+              unitMeasure(group) == GroupStatic.statisticSquareMeters OR
+              unitMeasure(group) == GroupStatic.statisticCubicMeters)
+            THEN quantitySoldBy(group, legalEntity, region, dateFrom, dateTo)
+        WHEN unitMeasure(group) == GroupStatic.statisticPounds
+            THEN netWeightSoldBy(group, legalEntity, region, dateFrom, dateTo)
+        WHEN unitMeasure(group) == GroupStatic.statisticLiter
+            THEN volumeSoldBy(group, legalEntity, region, dateFrom, dateTo)
+        WHEN unitMeasure(group) == GroupStatic.statisticSum
+            THEN retailSumSoldBy(group, legalEntity, region, dateFrom, dateTo);
+
+valueByTo 'Остаток на конец всего' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN balanceABy(group, legalEntity, region, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightABy(group, legalEntity, region, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeABy(group, legalEntity, region, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumABy(group, legalEntity, region, date)
+        ELSE 0 IF group IS StatisticGroup AND legalEntity IS LegalEntity AND region IS Region AND date IS DATE
+    ;
+
+valueResidentBy 'Продано отеч. пр-ва' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE dateFrom, DATE dateTo) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN quantitySoldResidentBy(group, legalEntity, region, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightSoldResidentBy(group, legalEntity, region, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeSoldResidentBy(group, legalEntity, region, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumSoldResidentBy(group, legalEntity, region, dateFrom, dateTo)
+        ELSE 0 IF group IS StatisticGroup AND legalEntity IS LegalEntity AND region IS Region
+    ;
+
+valueResidentByTo 'Остаток на конец отеч. пр-ва' (StatisticGroup group, LegalEntity legalEntity, Region region, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN balanceResidentABy(group, legalEntity, region, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightResidentABy(group, legalEntity, region, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeResidentABy(group, legalEntity, region, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumResidentABy(group, legalEntity, region, date)
+        ELSE 0 IF group IS StatisticGroup AND legalEntity IS LegalEntity AND region IS Region AND date IS DATE
+    ;
+
+totalSumSoldBy 'Продано, руб.' (StatisticGroup group, legalEntity, region, DATE dateFrom, DATE dateTo)=
+    GROUP SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock);
+
+
+totalSumResidentSoldBy 'В т.ч.отеч., руб.' (StatisticGroup group, legalEntity, region, DATE dateFrom, DATE dateTo)=
+    GROUP SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock);
+
+// суммовые показатели
+
+sumBalanceABy 'Сумма остатка на конец, руб.' (StatisticGroup group, legalEntity, region, DATE date) =
+    GROUP SUM sumA (Sku sku, Stock stock, date) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock), region(stock);
+
+
+///////////////--------по организации----------/////////////////
+
+//skipSale = DATA LOCAL BOOLEAN (Stock);
+
+//c коэффициентом пересчета за период//
+// всего
+quantitySoldBy 'Продано, шт' (StatisticGroup group, LegalEntity legalEntity, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM quantitySoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) * factor(group, sku) IF NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+netWeightSoldBy 'Продано, кг' (StatisticGroup group, LegalEntity legalEntity, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM netWeightSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku)  AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+volumeSoldBy 'Продано, л' (StatisticGroup group, LegalEntity legalEntity, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM volumeSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+retailSumSoldBy 'Продано, руб.' (StatisticGroup group, LegalEntity legalEntity, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+// отечест. производствава
+quantitySoldResidentBy 'Продано, шт' (StatisticGroup group, LegalEntity legalEntity, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM quantitySoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) * factor(group, sku) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+netWeightSoldResidentBy 'Продано, кг' (StatisticGroup group, LegalEntity legalEntity, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM netWeightSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+volumeSoldResidentBy 'Продано, л' (StatisticGroup group, LegalEntity legalEntity, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM volumeSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+retailSumSoldResidentBy 'Продано, руб.' (StatisticGroup group, LegalEntity legalEntity, DATE dateFrom, DATE dateTo)=
+    [ GROUP SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+//с коэффициентом пересчета на коцен//
+// всего
+balanceABy 'Остаток на конец' (StatisticGroup group, LegalEntity legalEntity, DATE date)=
+    [ GROUP SUM balanceA (Sku sku, Stock stock, date) * factor(group, sku) IF NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+netWeightABy 'Вес на конец, кг' (StatisticGroup group, LegalEntity legalEntity, DATE date)=
+    [ GROUP SUM netWeightBalanceALedger (Sku sku, Stock stock, date) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+volumeABy 'Объем на конец, л' (StatisticGroup group, LegalEntity legalEntity, DATE date)=
+    [ GROUP SUM volumeBalanceALedger (Sku sku, Stock stock, date) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+retailSumABy 'Сумма на конец, руб' (StatisticGroup group, LegalEntity legalEntity, DATE date)=
+    [ GROUP SUM sumA (Sku sku, Stock stock, date) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+// белорусского производства
+balanceResidentABy 'Остаток на конец' (StatisticGroup group, LegalEntity legalEntity, DATE date)=
+    [ GROUP SUM balanceA (Sku sku, Stock stock, date) * factor(group, sku) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+netWeightResidentABy 'Вес на конец, кг' (StatisticGroup group, LegalEntity legalEntity, DATE date)=
+    [ GROUP SUM netWeightBalanceALedger (Sku sku, Stock stock, date) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+volumeResidentABy 'Объем на конец, л' (StatisticGroup group, LegalEntity legalEntity, DATE date)=
+    [ GROUP SUM volumeBalanceALedger (Sku sku, Stock stock, date) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+retailSumResidentABy 'Сумма на конец, руб' (StatisticGroup group, LegalEntity legalEntity, DATE date)=
+    [ GROUP SUM sumA (Sku sku, Stock stock, date) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock)]
+        (legalEntity) / (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+valueBy 'Продано всего' (StatisticGroup group, LegalEntity legalEntity, DATE dateFrom, DATE dateTo) =
+    CASE
+        WHEN (unitMeasure(group) == GroupStatic.statisticThing OR
+            unitMeasure(group) == GroupStatic.statisticLinearMeters OR
+            unitMeasure(group) == GroupStatic.statisticPair OR
+            unitMeasure(group) == GroupStatic.statisticConditionalPiece OR
+            unitMeasure(group) == GroupStatic.statisticSquareMeters OR
+            unitMeasure(group) == GroupStatic.statisticCubicMeters)
+        THEN quantitySoldBy(group, legalEntity, dateFrom, dateTo)
+        WHEN unitMeasure(group) == GroupStatic.statisticPounds
+        THEN netWeightSoldBy(group, legalEntity, dateFrom, dateTo)
+        WHEN unitMeasure(group) == GroupStatic.statisticLiter
+        THEN volumeSoldBy(group, legalEntity, dateFrom, dateTo)
+        WHEN unitMeasure(group) == GroupStatic.statisticSum
+        THEN retailSumSoldBy(group, legalEntity, dateFrom, dateTo);
+
+valueByTo 'Остаток на конец всего' (StatisticGroup group, LegalEntity legalEntity, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+            unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+            unitMeasure(group)==GroupStatic.statisticPair OR
+            unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+            unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+            unitMeasure(group)==GroupStatic.statisticCubicMeters)
+        THEN balanceABy(group, legalEntity, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+        THEN netWeightABy(group, legalEntity, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+        THEN volumeABy(group, legalEntity, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+        THEN retailSumABy(group, legalEntity, date)
+        ELSE 0 IF group IS StatisticGroup AND legalEntity IS LegalEntity AND date IS DATE
+;
+
+valueResidentBy 'Продано отеч. пр-ва' (StatisticGroup group, LegalEntity legalEntity, DATE dateFrom, DATE dateTo) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+            unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+            unitMeasure(group)==GroupStatic.statisticPair OR
+            unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+            unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+            unitMeasure(group)==GroupStatic.statisticCubicMeters)
+        THEN quantitySoldResidentBy(group, legalEntity, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+        THEN netWeightSoldResidentBy(group, legalEntity, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+        THEN volumeSoldResidentBy(group, legalEntity, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+        THEN retailSumSoldResidentBy(group, legalEntity, dateFrom, dateTo)
+        ELSE 0 IF group IS StatisticGroup AND legalEntity IS LegalEntity
+;
+
+valueResidentByTo 'Остаток на конец отеч. пр-ва' (StatisticGroup group, LegalEntity legalEntity, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+            unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+            unitMeasure(group)==GroupStatic.statisticPair OR
+            unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+            unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+            unitMeasure(group)==GroupStatic.statisticCubicMeters)
+        THEN balanceResidentABy(group, legalEntity, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+        THEN netWeightResidentABy(group, legalEntity, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+        THEN volumeResidentABy(group, legalEntity, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+        THEN retailSumResidentABy(group, legalEntity, date)
+        ELSE 0 IF group IS StatisticGroup AND legalEntity IS LegalEntity AND date IS DATE
+;
+
+totalSumSoldBy 'Продано, руб.' (StatisticGroup group, legalEntity, DATE dateFrom, DATE dateTo)=
+    GROUP SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock);
+
+
+totalSumResidentSoldBy 'В т.ч.отеч., руб.' (StatisticGroup group, legalEntity, DATE dateFrom, DATE dateTo)=
+    GROUP SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock);
+
+// суммовые показатели
+
+sumBalanceABy 'Сумма остатка на конец, руб.' (StatisticGroup group, legalEntity, DATE date) =
+    GROUP SUM sumA (Sku sku, Stock stock, date) IF isParent(group, sku) AND NOT skipSale(stock)
+    BY legalEntity(stock);
+
+//------------------------------------- остатки и продажи по складу-------------------------------------//
+
+                             //с коэффициентом пересчета на коцен//
+valueByFrom 'Остаток на начало, ЕИ' (StatisticGroup group, Stock stock, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN balanceBBy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightBBy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeBBy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumBBy(group, stock, date)
+        ELSE 0 IF group IS StatisticGroup AND stock IS Stock AND date IS DATE
+    ;
+
+valueResidentByFrom 'В т.ч. отеч., ЕИ' (StatisticGroup group, Stock stock, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN balanceResidentBBy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightResidentBBy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeResidentBBy(group, stock, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumResidentBBy(group, stock, date)
+        ELSE 0 IF group IS StatisticGroup AND stock IS Stock AND date IS DATE
+    ;
+
+
+totalSumSoldBy 'Продано, руб.' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP SUM calcTotalSumSoldBy(group,stock, DATE date) IF date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP SUM sumSoldStatistic (Sku sku, stock, dateFrom, dateTo) IF isParent(group, sku));
+
+totalSumResidentSoldBy 'В т.ч.отеч., руб.' (StatisticGroup group, Stock stock, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP SUM calcTotalSumResidentSoldBy(group,stock, DATE date) IF date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP SUM sumSoldStatistic (Sku sku, stock, dateFrom, dateTo) IF resident (group, sku));
+
+// суммовые показатели
+sumBalanceBBy 'Сумма остатка на начало, руб.' (StatisticGroup group, Stock stock, DATE dateFrom) =
+    IF useCalcData() THEN calcSumBalanceABy(group,stock,sum(dateFrom,-1))
+    ELSE (GROUP SUM sumB (Sku sku, stock, dateFrom) IF isParent(group, sku));
+
+sumResidentBalanceBBy 'В т.ч.отеч., руб.' (StatisticGroup group, Stock stock, DATE dateFrom) =
+    IF useCalcData() THEN calcSumResidentBalanceABy(group,stock,sum(dateFrom,-1))
+    ELSE (GROUP SUM sumB (Sku sku, stock, dateFrom) IF resident (group, sku));
+
+sumBalanceABy 'Сумма остатка на конец, руб.' (StatisticGroup group, Stock stock, DATE dateTo) =
+    IF useCalcData() THEN calcSumBalanceABy(group,stock,dateTo)
+    ELSE (GROUP SUM sumA (Sku sku, stock, dateTo) IF isParent(group, sku));
+
+sumResidentBalanceABy 'В т.ч.отеч., руб.' (StatisticGroup group, Stock stock, DATE dateTo) =
+    IF useCalcData() THEN calcSumResidentBalanceABy(group,stock,dateTo)
+    ELSE (GROUP SUM sumA (Sku sku, stock, dateTo) IF resident (group, sku));
+
+
+skipPrint = ABSTRACT CASE BOOLEAN (Stock);
+showPrint (Stock st) = st IS Stock AND NOT skipPrint(st);
+
+ 
+//---------------------------------------------- Автоматическое заполнение -----------------------------------------------------//
+
+loadDefaultStatisticGroupType 'Добавить значение классификатора стат.групп'(ISTRING[100] iname, STRING[20] isid, BPSTRING[3] isidCountry)  {
+    IF NOT statisticGroupTypeId(isid) THEN {
+        NEW t = StatisticGroupType {
+            name(t) <- iname;
+            id (t) <- isid;
+            country(t) <- country(isidCountry);
+        }
+    }
+ }
+ 
+loadDefaultStatistic 'Добавить значение статистические группы'(STRING[20] sidType, BPSTRING[12] sidParent, ISTRING[250] iname, BPSTRING[12] isid, GroupStatic groupStatic, value)  { 
+    IF NOT groupIdTypeIdGroup(sidType, isid) THEN {
+        NEW g = StatisticGroup {
+            groupType(g) <- statisticGroupTypeId(sidType);
+            sid(g) <- isid;
+        }
+    }
+    
+    FOR StatisticGroup g == groupIdTypeIdGroup(sidType, isid) DO {
+        parent(g) <- groupIdTypeIdGroup(sidType, sidParent);
+        
+        name(g) <- iname;
+        unitMeasure(g) <- groupStatic;
+        conversionFactor(g) <- NUMERIC[14,5](value);
+    }
+}
+
+loadDefaultResidentCountry 'Добавить отеч. производ' (BPSTRING[3] idCountry, BPSTRING[3] idCountry2)  { 
+    resident(Country a,Country b) <- TRUE WHERE a == country(idCountry) AND b == country(idCountry2);
+}
+
+loadDefaultStatisticGroups 'Загрузить стандартные статистические группы и классификатор' ()  ABSTRACT LIST ( )  IN loadDefault;
+@implementLoadDefaultData(loadDefaultStatisticGroups);
+
+statisticGroupTypeDefault = DATA LOCAL NESTED StatisticGroupType();
+copy 'Копировать' (StatisticGroupType type)  { 
+	NEWSESSION NESTED (statisticGroupTypeDefault){
+	    statisticGroupTypeDefault() <- NULL;
+	       
+	    NEW t = StatisticGroupType {
+	        country(t) <- country(type);
+	        name(t) <- ISTRING[100](name(type) +' (копия)');         
+	
+	        LOCAL prev =  StatisticGroup (StatisticGroup);   
+	        LOCAL new =  StatisticGroup (StatisticGroup);   
+	
+	        prev(StatisticGroup d) <- NULL;
+	        new(StatisticGroup d) <- NULL;
+	        
+	        FOR groupType(StatisticGroup group) == type NEW g = StatisticGroup DO {
+	            groupType(g) <- t;
+	            name(g) <- name(group);  
+	            sid(g) <- sid(group);     
+	            unitMeasure(g) <- unitMeasure(group);
+	            conversionFactor(g) <- conversionFactor(group);
+	
+	            prev(g) <- group;
+	            new(group) <- g;
+	        }
+	        parent(StatisticGroup group) <- new(parent(prev(group))) WHERE groupType(group) == t; 
+	        statisticGroupTypeDefault() <- t;
+	    }
+	    apply();
+	    SHOW statisticGroups OBJECTS ss = country(statisticGroupTypeDefault()), c = statisticGroupTypeDefault();
+	    statisticGroupTypeDefault() <- NULL;
+	}
+} TOOLBAR;
+
+EXTEND FORM statisticGroupTypes
+    PROPERTIES (t) copy
+;
+
+//---------------------------- Новый статистический отчёт с выбором складов --------------------------------------------
+
+statisticsLegalEntity  = DATA LOCAL LegalEntity();
+nameStatisticsLegalEntity  = name(statisticsLegalEntity());
+
+fillCalcData (DATE dFrom, DATE dTo) {
+    
+    FOR isCompany(Stock stock) NOINLINE DO {
+        balanceSku(Sku s, stock) <- balanceA(s,stock,dTo);
+        sumSku(Sku s, stock) <- sumA(s,stock,dTo);
+            
+        FOR iterate(DATE date, dFrom, dTo) ORDER DESC date NOINLINE DO {
+            LOCAL localQuantitySoldBy = NUMERIC[30,14] (StatisticGroup, Sku);
+            localQuantitySoldBy(StatisticGroup group, Sku sku) <- (GROUP SUM [GROUP SUM quantity(SaleLedger ledger) IF active(ledger) AND NOT skipStatistic(ledger)
+                                                                            BY sku(ledger), stock(ledger), date(ledger)](sku, stock,date) IF isParent(group,sku))/
+                                                                            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+            calcQuantitySoldBy(StatisticGroup group, stock, date) <- GROUP SUM localQuantitySoldBy(group, Sku sku) * factor(group, sku);
+            calcNetWeightSoldBy(StatisticGroup group, stock, date) <- GROUP SUM localQuantitySoldBy(group, Sku sku) * netWeight(sku);
+            calcVolumeSoldBy(StatisticGroup group, stock, date) <- GROUP SUM localQuantitySoldBy(group, Sku sku) * volume(sku);
+            calcRetailSumSoldBy(StatisticGroup group, stock, date) <- (GROUP SUM [GROUP SUM sum(SaleLedger ledger) IF active(ledger) AND NOT skipStatistic(ledger)
+                                                                                BY sku(ledger), stock(ledger), date(ledger)](Sku sku, stock, date) IF isParent(group,sku))/
+                                                                                (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+            calcQuantitySoldResidentBy(StatisticGroup group, stock, date) <- GROUP SUM localQuantitySoldBy(group, Sku sku) * factor(group, sku) IF resident(group,sku);
+            calcNetWeightSoldResidentBy(StatisticGroup group, stock, date) <- GROUP SUM localQuantitySoldBy(group, Sku sku) * netWeight(sku) IF resident(group,sku);
+            calcVolumeSoldResidentBy(StatisticGroup group, stock, date) <- GROUP SUM localQuantitySoldBy(group, Sku sku) * volume(sku) IF resident(group,sku);
+            calcRetailSumSoldResidentBy(StatisticGroup group, stock, date) <- (GROUP SUM [GROUP SUM sum(SaleLedger ledger) IF active(ledger) AND NOT skipStatistic(ledger)
+                                                                                        BY sku(ledger), stock(ledger), date(ledger)](Sku sku, stock, date) IF resident(group,sku))/
+                                                                                        (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+            calcBalanceABy(StatisticGroup group, stock, date) <- (GROUP SUM balanceSku(Sku sku, stock) * factor(group, sku) IF isParent(group,sku))/
+                                                                 (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+            calcNetWeightABy(StatisticGroup group, stock, date) <- (GROUP SUM balanceSku(Sku sku, stock) * netWeight(sku) IF isParent(group,sku))/
+                                                                   (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+            calcVolumeABy(StatisticGroup group, stock, date) <- (GROUP SUM balanceSku(Sku sku, stock) * volume(sku) IF isParent(group,sku))/
+                                                                (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+            calcRetailSumABy(StatisticGroup group, stock, date) <- (GROUP SUM sumSku(Sku sku, stock) IF isParent(group, sku))/
+                                                                   (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+            calcBalanceResidentABy(StatisticGroup group, stock, date) <- (GROUP SUM balanceSku(Sku sku, stock) * factor(group, sku) IF resident(group,sku))/
+                                                                         (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+            calcNetWeightResidentABy(StatisticGroup group, stock, date) <- (GROUP SUM balanceSku(Sku sku, stock) * netWeight(sku) IF resident(group,sku))/
+                                                                           (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+            calcVolumeResidentABy(StatisticGroup group, stock, date) <- (GROUP SUM balanceSku(Sku sku, stock) * volume(sku) IF resident(group,sku))/
+                                                                        (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+            calcRetailSumResidentABy(StatisticGroup group, stock, date) <- (GROUP SUM sumSku(Sku sku, stock) IF resident(group, sku))/
+                                                                           (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+            calcTotalSumSoldBy(StatisticGroup group, stock, date) <- GROUP SUM [GROUP SUM sum(SaleLedger ledger) IF active(ledger) AND NOT skipStatistic(ledger)
+                                                                                BY sku(ledger), stock(ledger), date(ledger)](Sku sku, stock, date) IF isParent(group, sku);
+            calcTotalSumResidentSoldBy(StatisticGroup group, stock, date) <- GROUP SUM [GROUP SUM sum(SaleLedger ledger) IF active(ledger) AND NOT skipStatistic(ledger)
+                                                                                        BY sku(ledger), stock(ledger), date(ledger)](Sku sku, stock, date) IF resident(group, sku);
+            calcSumBalanceABy(StatisticGroup group, stock, date) <- GROUP SUM  sumSku(Sku sku, stock) IF isParent(group, sku);
+            calcSumResidentBalanceABy(StatisticGroup group, stock, date) <- GROUP SUM  sumSku(Sku sku, stock) IF resident(group, sku);
+            APPLY NESTED LOCAL;
+            
+            balanceSku(Sku s, stock) <- balanceSku(s,stock) (-) signedQuantity(s,stock,date) WHERE signedQuantity(s,stock,date); 
+            sumSku(Sku s, stock) <- sumSku(s,stock) (-) signedSum(s,stock,date) WHERE signedSum(s,stock,date); 
+        }
+    }
+}
+
+// Отметка для групп
+allStocks 'Отм' = DATA LOCAL BOOLEAN();
+
+dataIn 'Отм.' = DATA LOCAL BOOLEAN (StockGroup);
+
+levelParentStock (StockGroup stockGroup) =
+    GROUP MIN level(stockGroup, StockGroup parent) IF dataIn(parent);
+    
+nearestParentStockGroup (StockGroup stockGroup) = stockGroup(stockGroup, levelParentStock(stockGroup));
+nearestIn (StockGroup stockGroup) =
+    dataIn(nearestParentStockGroup(stockGroup));
+
+inStat 'Отм' (StockGroup stockGroup) =
+    OVERRIDE dataIn(stockGroup), nearestIn(stockGroup), allStocks() AND stockGroup IS StockGroup;
+
+
+// Отметка для складов
+skipStock = ABSTRACT BOOLEAN (Stock);
+dataIn 'Отм.' = DATA LOCAL BOOLEAN (Stock);
+inStat 'Отм' = ABSTRACT CASE OVERRIDE BOOLEAN (Stock);
+inStat (Stock stock) += WHEN stock IS Stock THEN
+    (OVERRIDE dataIn(stock), inStat(stockGroup(stock))) AND 
+    (legalEntity(stock) == statisticsLegalEntity() OR NOT statisticsLegalEntity()) AND NOT skipStock(stock);
+
+
+//с коэффициентом пересчета на конец//
+// всего
+balanceABy 'Остаток на конец' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcBalanceABy(group, Stock stock, date) IF inStat(stock))
+    ELSE (GROUP
+        SUM balanceA (Sku sku, Stock stock, date) * factor(group, sku) IF inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightABy 'Вес на конец, кг' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcNetWeightABy(group, Stock stock, date) IF inStat(stock))
+    ELSE (GROUP
+        SUM netWeightBalanceALedger (Sku sku, Stock stock, date) IF isParent(group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeABy 'Объем на конец, л' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcVolumeABy(group, Stock stock, date) IF inStat(stock))
+    ELSE (GROUP
+        SUM volumeBalanceALedger (Sku sku, Stock stock, date) IF isParent(group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumABy 'Сумма на конец, сум.' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcRetailSumABy(group, Stock stock, date) IF inStat(stock))
+    ELSE (GROUP
+        SUM sumA (Sku sku, Stock stock, date) IF isParent(group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+        
+// отечеств. пр-ва
+balanceResidentABy 'Остаток на конец' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcBalanceResidentABy(group, Stock stock, date) IF inStat(stock))
+    ELSE (GROUP
+        SUM balanceA (Sku sku, Stock stock, date) * factor(group, sku) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightResidentABy 'Вес на конец, кг' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcNetWeightResidentABy(group, Stock stock, date) IF inStat(stock))
+    ELSE (GROUP
+        SUM netWeightBalanceALedger (Sku sku, Stock stock, date) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeResidentABy 'Объем на конец, л' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcVolumeResidentABy(group, Stock stock, date) IF inStat(stock))
+    ELSE (GROUP
+        SUM volumeBalanceALedger (Sku sku, Stock stock, date) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumResidentABy 'Сумма на конец, сум.' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcRetailSumResidentABy(group, Stock stock, date) IF inStat(stock))
+    ELSE (GROUP
+        SUM sumA (Sku sku, Stock stock, date) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+//с коэффициентом пересчета на начало//
+// всего
+balanceBBy 'Остаток на начало' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcBalanceABy(group, Stock stock, sum(date,-1)) IF inStat(stock))
+    ELSE (GROUP
+        SUM balanceB (Sku sku, Stock stock, date) * factor(group, sku) IF inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightBBy 'Вес на начало, кг' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcNetWeightABy(group, Stock stock, sum(date,-1)) IF inStat(stock))
+    ELSE (GROUP
+        SUM netWeightBalanceBLedger (Sku sku, Stock stock, date) IF isParent(group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeBBy 'Объем на начало, л' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcVolumeABy(group, Stock stock, sum(date,-1)) IF inStat(stock))
+    ELSE (GROUP
+        SUM volumeBalanceBLedger (Sku sku, Stock stock, date) IF isParent(group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumBBy 'Сумма на начало, сум.' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcRetailSumABy(group, Stock stock, sum(date,-1)) IF inStat(stock))
+    ELSE (GROUP
+        SUM sumB (Sku sku, Stock stock, date) IF isParent(group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+                  
+
+// отечеств. пр-ва
+balanceResidentBBy 'Остаток на начало' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcBalanceResidentABy(group, Stock stock, sum(date,-1)) IF inStat(stock))
+    ELSE (GROUP
+        SUM balanceB (Sku sku, Stock stock, date) * factor(group, sku) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightResidentBBy 'Вес на начало, кг' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcNetWeightResidentABy(group, Stock stock, sum(date,-1)) IF inStat(stock))
+    ELSE (GROUP
+        SUM netWeightBalanceBLedger (Sku sku, Stock stock, date) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeResidentBBy 'Объем на начало, л' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcVolumeResidentABy(group, Stock stock, sum(date,-1)) IF inStat(stock))
+    ELSE (GROUP
+        SUM volumeBalanceBLedger (Sku sku, Stock stock, date) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumResidentBBy 'Сумма на начало, сум.' (StatisticGroup group, DATE date)=
+    IF useCalcData() THEN
+        (GROUP SUM calcRetailSumResidentABy(group, Stock stock, sum(date,-1)) IF inStat(stock))
+    ELSE (GROUP
+        SUM sumB (Sku sku, Stock stock, date) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+
+//всего
+quantitySoldBy 'Продано, шт' (StatisticGroup group, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcQuantitySoldBy(group, Stock stock, DATE date) IF inStat(stock) AND date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM quantitySoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) * factor(group, sku)  IF inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightSoldBy 'Продано, кг' (StatisticGroup group, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcNetWeightSoldBy(group, Stock stock, DATE date) IF inStat(stock) AND date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM netWeightSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeSoldBy 'Продано, л' (StatisticGroup group, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcVolumeSoldBy(group, Stock stock, DATE date) IF inStat(stock) AND date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM volumeSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumSoldBy 'Продано, сум.' (StatisticGroup group, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcRetailSumSoldBy(group, Stock stock, DATE date) IF inStat(stock) AND date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+
+//отечеств. пр-ва
+quantitySoldResidentBy 'Продано, шт' (StatisticGroup group, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcQuantitySoldResidentBy(group, Stock stock, DATE date) IF inStat(stock) AND date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM quantitySoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) * factor(group, sku) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+netWeightSoldResidentBy 'Продано, кг' (StatisticGroup group, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcNetWeightSoldResidentBy(group, Stock stock, DATE date) IF inStat(stock) AND date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM netWeightSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+volumeSoldResidentBy 'Продано, л' (StatisticGroup group, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcVolumeSoldResidentBy(group, Stock stock, DATE date) IF inStat(stock) AND date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM volumeSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+retailSumSoldResidentBy 'Продано, сум.' (StatisticGroup group, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcRetailSumSoldResidentBy(group, Stock stock, DATE date) IF inStat(stock) AND date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku) AND inStat(stock))/
+            (OVERRIDE conversionFactor(group), 1 IF group IS StatisticGroup);
+//-- на конец
+netWeightBalanceALedger 'Вес товара на конец , кг' (Sku sku, DATE date) 
+   = GROUP SUM balanceA (sku, Stock stock, date) * netWeight(sku) IF inStat(stock);   
+volumeBalanceALedger 'Объем товара на конец , л' (Sku sku, DATE date) =
+    GROUP SUM balanceA (sku, Stock stock, date) * volumeSaleStatistics(sku) IF inStat(stock);;
+
+//-- на начало
+netWeightBalanceBLedger 'Вес товара на начало , кг' (Sku sku, DATE date) =
+    GROUP SUM balanceB (sku, Stock stock, date) * netWeight(sku) IF inStat(stock);;
+volumeBalanceBLedger 'Объем товара на начало , л' (Sku sku, DATE date) =
+    GROUP SUM balanceB (sku, Stock stock, date) * volumeSaleStatistics(sku) IF inStat(stock);;
+
+
+valueBy 'Продано' (StatisticGroup group, DATE dateFrom, DATE dateTo) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN quantitySoldBy(group, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightSoldBy(group, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeSoldBy(group, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumSoldBy(group, dateFrom, dateTo)
+        ELSE 0 IF group IS StatisticGroup
+    ;
+
+valueResidentBy 'Продано, бел. пр-ва' (StatisticGroup group, DATE dateFrom, DATE dateTo) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN quantitySoldResidentBy(group, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightSoldResidentBy(group, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeSoldResidentBy(group, dateFrom, dateTo)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumSoldResidentBy(group, dateFrom, dateTo)
+        ELSE 0 IF group IS StatisticGroup
+    ;
+        
+valueByTo 'Остаток на конец' (StatisticGroup group, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN balanceABy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightABy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeABy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumABy(group, date)
+        ELSE 0 IF group IS StatisticGroup AND date IS DATE
+    ;
+    
+valueResidentByTo 'Остаток на конец, бел. пр-ва' (StatisticGroup group, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN balanceResidentABy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightResidentABy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeResidentABy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumResidentABy(group, date)
+        ELSE 0 IF group IS StatisticGroup AND date IS DATE
+    ;
+
+valueByFrom 'Остаток на начало, ЕИ' (StatisticGroup group, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN balanceBBy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightBBy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeBBy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumBBy(group, date)
+        ELSE 0 IF group IS StatisticGroup AND date IS DATE
+    ;
+
+valueResidentByFrom 'В т.ч. отеч., ЕИ' (StatisticGroup group, DATE date) =
+    CASE
+        WHEN (unitMeasure(group)==GroupStatic.statisticThing OR
+             unitMeasure(group)==GroupStatic.statisticLinearMeters OR
+             unitMeasure(group)==GroupStatic.statisticPair OR
+             unitMeasure(group)==GroupStatic.statisticConditionalPiece OR
+             unitMeasure(group)==GroupStatic.statisticSquareMeters OR
+             unitMeasure(group)==GroupStatic.statisticCubicMeters)
+            THEN balanceResidentBBy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticPounds
+            THEN netWeightResidentBBy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticLiter
+            THEN volumeResidentBBy(group, date)
+        WHEN unitMeasure(group)==GroupStatic.statisticSum
+            THEN retailSumResidentBBy(group, date)
+        ELSE 0 IF group IS StatisticGroup AND date IS DATE
+    ;
+
+extraTotalSumSoldBy = ABSTRACT NUMERIC[16,5](StatisticGroup, DATE, DATE);
+
+totalSumSoldBy 'Продано, руб.' (StatisticGroup group, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcTotalSumSoldBy(group, Stock stock, DATE date) IF inStat(stock) AND date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF isParent(group, sku)  AND inStat(stock)) 
+            (+) extraTotalSumSoldBy(group, dateFrom, dateTo);
+
+totalSumResidentSoldBy 'В т.ч.отеч., руб.' (StatisticGroup group, DATE dateFrom, DATE dateTo)=
+    IF useCalcData() THEN (GROUP
+        SUM calcTotalSumResidentSoldBy(group, Stock stock, DATE date) IF inStat(stock) AND date >= dateFrom AND date <= dateTo)
+    ELSE (GROUP
+        SUM sumSoldStatistic (Sku sku, Stock stock, dateFrom, dateTo) IF resident (group, sku)  AND inStat(stock));
+
+// суммовые показатели
+sumBalanceBBy 'Сумма остатка на начало, руб.' (StatisticGroup group, DATE dateFrom) =
+    IF useCalcData() THEN (GROUP
+        SUM calcSumBalanceABy(group, Stock stock, sum(dateFrom,-1)) IF inStat(stock))
+    ELSE (GROUP
+        SUM sumB (Sku sku, Stock stock, dateFrom) IF isParent(group, sku)  AND inStat(stock));
+
+sumResidentBalanceBBy 'В т.ч.отеч., руб.' (StatisticGroup group, DATE dateFrom) =
+    IF useCalcData() THEN (GROUP
+        SUM calcSumResidentBalanceABy(group, Stock stock, sum(dateFrom,-1)) IF inStat(stock))
+    ELSE (GROUP
+        SUM sumB (Sku sku, Stock stock, dateFrom) IF resident (group, sku)  AND inStat(stock));
+
+sumBalanceABy 'Сумма остатка на конец, руб.' (StatisticGroup group, DATE dateTo) =
+    IF useCalcData() THEN (GROUP
+        SUM calcSumBalanceABy(group, Stock stock, dateTo) IF inStat(stock))
+    ELSE (GROUP
+        SUM sumA (Sku sku, Stock stock, dateTo) IF isParent(group, sku)  AND inStat(stock));
+
+sumResidentBalanceABy 'В т.ч.отеч., руб.' (StatisticGroup group, DATE dateTo) =
+    IF useCalcData() THEN (GROUP
+        SUM calcSumResidentBalanceABy(group, Stock stock, dateTo) IF inStat(stock))
+    ELSE (GROUP
+        SUM sumA (Sku sku, Stock stock, dateTo) IF resident (group, sku)  AND inStat(stock));
+
+dataStocks 'Склады' = GROUP CONCAT name(Stock s) IF inStat(s), ', ' ORDER s;
+stocks() = CONCAT '', STRING[3000](dataStocks()), '...' IF length(dataStocks()) > 3000;
+countInStat = GROUP SUM 1 IF inStat(Stock s);
+
+quantityNoGroupsB 'Количество товаров без групп на начало' (StatisticGroupType type, DATE date) = 
+    GROUP SUM 1 IF [ GROUP SUM 1 IF balanceB(Sku sku, Stock stock, date) AND inStat(stock) BY sku](Sku sku) 
+        AND type IS StatisticGroupType //AND Sku sku IS Sku AND Stock stock IS Stock AND DATE date IS DATE 
+        AND NOT statistic(type, sku);
+
+quantityNoGroupsA 'Количество товаров без групп на конец' (StatisticGroupType type, DATE date) = 
+    GROUP SUM 1 IF [ GROUP SUM 1 IF balanceA(Sku sku, Stock stock, date) AND inStat(stock) BY sku](Sku sku)  
+        AND type IS StatisticGroupType // AND Sku sku IS Sku AND Stock stock IS Stock AND DATE date IS DATE
+        AND NOT statistic(type, sku);
+
+quantityNoGroups 'Количество товаров без групп, шт' (StatisticGroupType type) = 
+    GROUP SUM 1 IF type IS StatisticGroupType AND Sku sku IS Sku AND
+        NOT statistic(type, sku);
+
+quantitySoldNot 'Продано без группы, шт' (StatisticGroupType type, DATE dateFrom, DATE dateTo)=
+    GROUP SUM quantitySoldStatistic(Sku sku, Stock stock, dateFrom, dateTo) IF type IS StatisticGroupType AND NOT       
+    statistic(type,sku) AND inStat(stock) ;
+
+extraSumSoldNot = ABSTRACT NUMERIC[16,5](StatisticGroupType, DATE, DATE);
+
+sumSoldNot 'Продано сум без группы, руб' (StatisticGroupType type, DATE dateFrom, DATE dateTo)=
+    (GROUP SUM sumSoldStatistic(Sku sku, Stock stock, dateFrom, dateTo) IF type IS StatisticGroupType AND NOT
+        statistic(type,sku) AND inStat(stock))
+        (+) extraSumSoldNot(type, dateFrom, dateTo);
+balanceBNot 'Остаток на начало без групп, шт' (StatisticGroupType type, DATE date)=
+    GROUP SUM balanceB(Sku sku, Stock stock, date) IF type IS StatisticGroupType AND NOT       
+    statistic(type,sku) AND inStat(stock);  
+balanceANot 'Остаток на конец без групп, шт' (StatisticGroupType type, DATE date)=
+    GROUP SUM balanceA(Sku sku, Stock stock, date) IF type IS StatisticGroupType AND NOT       
+    statistic(type,sku) AND inStat(stock);         
+
+noThousandsInStatistics 'Статистический отчёт в рублях' = DATA BOOLEAN ();
+
+EXTEND FORM options
+    PROPERTIES() noThousandsInStatistics
+;
+DESIGN options {
+    sale {
+        MOVE PROPERTY(noThousandsInStatistics());
+    }
+}
+
+FORM statisticalReportStockSelectPrint 'Статистический отчет'
+    OBJECTS params = (dFrom = DATE, dTo = DATE) PANEL SUBREPORT
+    PROPERTIES objFrom = VALUE(dFrom), objTo = VALUE(dTo)
+     
+    PROPERTIES noThousandsInStatistics() 
+     
+    OBJECTS c = StatisticGroupType PANEL
+    PROPERTIES SELECTOR name(c)
+    PROPERTIES quantityNoGroups(c), quantityNoGroupsB(c, dFrom), quantityNoGroupsA(c, dTo)
+  
+    PROPERTIES quantitySoldNot(c,dFrom, dTo), sumSoldNot(c,dFrom, dTo), balanceBNot(c, dFrom), balanceANot(c, dTo)
+    PROPERTIES() stocks, currentDateTime
+    
+    OBJECTS g=StatisticGroup                                   
+
+    PROPERTIES(g) READONLY nameLevel4, sid, nameUOM, nameReportUOM
+
+    PROPERTIES(g, dFrom) READONLY valueByFrom, valueResidentByFrom,
+                                     sumBalanceBBy, sumResidentBalanceBBy
+    PROPERTIES(g, dFrom, dTo) READONLY valueBy, valueResidentBy,
+                                          totalSumSoldBy, totalSumResidentSoldBy
+    PROPERTIES(g, dTo) READONLY valueByTo, valueResidentByTo,
+                                   sumBalanceABy, sumResidentBalanceABy
+    PROPERTIES READONLY canonicalOrderSort(g), level(g)
+    ORDERS canonicalOrderSort(g)                                                                    
+   
+    FILTERS groupType(g) == c
+                                  
+;
+
+printStatisticalReportStockSelect 'Статистический отчет по складам' (StatisticGroupType c, DATE dFrom, DATE dTo, Stock s)  { 
+    dataIn(s) <- TRUE WHERE NOT countInStat();
+    PRINT statisticalReportStockSelectPrint OBJECTS c = c , dFrom = dFrom, dTo = dTo ;
+} IMAGE 'print.png' IN print;  
+printXLSStatisticalReportStockSelect 'Статистический отчет по складам (XLS)' (StatisticGroupType c, DATE dFrom, DATE dTo, Stock s)  { 
+    dataIn(s) <- TRUE WHERE NOT countInStat();
+    PRINT statisticalReportStockSelectPrint OBJECTS c = c , dFrom = dFrom, dTo = dTo XLS;
+} IMAGE 'print.png' IN print;
+
+FORM statisticalReportStockInStatPrint 'Статистический отчет по складам'
+    OBJECTS params = (dFrom = DATE, dTo = DATE) PANEL SUBREPORT
+    PROPERTIES objFrom = VALUE(dFrom), objTo = VALUE(dTo)
+     
+    PROPERTIES noThousandsInStatistics() 
+     
+    OBJECTS c = StatisticGroupType PANEL
+    PROPERTIES SELECTOR name(c)
+    PROPERTIES quantityNoGroups(c), quantityNoGroupsB(c, dFrom), quantityNoGroupsA(c, dTo)
+  
+    PROPERTIES quantitySoldNot(c,dFrom, dTo), balanceBNot(c, dFrom), balanceANot(c, dTo)
+    PROPERTIES() stocks, currentDateTime
+    
+    OBJECTS s = Stock
+    PROPERTIES name(s)
+    
+    OBJECTS g=StatisticGroup                                   
+
+    PROPERTIES(g) READONLY nameLevel4, sid, nameUOM, nameReportUOM
+
+    PROPERTIES(g, s, dFrom) READONLY valueByFrom, valueResidentByFrom,
+                                     sumBalanceBBy, sumResidentBalanceBBy
+    PROPERTIES(g, s, dFrom, dTo) READONLY valueBy, valueResidentBy,
+                                          totalSumSoldBy, totalSumResidentSoldBy
+    PROPERTIES(g, s, dTo) READONLY valueByTo, valueResidentByTo,
+                                   sumBalanceABy, sumResidentBalanceABy
+    PROPERTIES READONLY canonicalOrderSort(g), level(g)
+    ORDERS canonicalOrderSort(g)                                                                    
+   
+    FILTERS groupType(g) == c, inStat(s)
+;
+
+printStatisticalReportStockInStat 'Статистический отчет с разбиением по складам' (StatisticGroupType c, DATE dFrom, DATE dTo, Stock s)  { 
+    dataIn(s) <- TRUE WHERE NOT countInStat();
+    PRINT statisticalReportStockInStatPrint OBJECTS c = c, dFrom = dFrom, dTo = dTo ;
+} IMAGE 'print.png' IN print;  
+printStatisticalReportStockInStatXls 'Статистический отчет с разбиением по складам (XLS)' (StatisticGroupType c, DATE dFrom, DATE dTo, Stock s)  { 
+    dataIn(s) <- TRUE WHERE NOT countInStat();
+    PRINT statisticalReportStockInStatPrint OBJECTS c = c, dFrom = dFrom, dTo = dTo XLS;
+} IMAGE 'print.png' IN print; 
+
+FORM statisticalReportStockSelect 'Статистический отчет'
+
+    OBJECTS params = (dFrom = DATE, dTo = DATE) PANEL
+    PROPERTIES objFrom = VALUE(dFrom), objTo = VALUE(dTo)
+
+    PROPERTIES nameStatisticsLegalEntity() 
+
+    OBJECTS c = StatisticGroupType PANEL
+    PROPERTIES SELECTOR name(c)
+
+    TREE stockGroupTree sta=BPSTRING[3], stg = StockGroup PARENT parent(stg)
+    PROPERTIES READONLY VALUE(sta), stgTreeName = name(stg)
+    PROPERTIES() allStocks DRAW sta GRID
+    PROPERTIES inStat(stg)
+    FILTERS stringEqualsAll(sta)
+ 
+    OBJECTS s=Stock 
+    PROPERTIES(s) inStat, name READONLY, nameLegalEntity READONLY, nameRegion READONLY
+    ORDERS name(s)
+    FILTERS s IS Stock AND NOT stg IS StockGroup OR isParent(stg, s)
+ 
+    FILTERS countCompanyStock(stg), isCompany(s) 
+    FILTERS legalEntity(s) == statisticsLegalEntity() OR NOT statisticsLegalEntity()
+
+//    OBJECTS sk=Sku
+//    PROPERTIES READONLY name(sk)
+//    FILTERS NOT statistic(c,sk)
+
+    PROPERTIES (c, dFrom, dTo, s) printXLSStatisticalReportStockSelect, printStatisticalReportStockSelect, 
+                                  printStatisticalReportStockInStat, printStatisticalReportStockInStatXls
+;
+
+setDefaultStatisticGroupType()  { 
+    SEEK statisticalReportStockSelect.c = defaultStatisticGroupType();
+}
+
+EXTEND FORM statisticalReportStockSelect
+    EVENTS 
+        ON INIT setDefaultStatisticGroupType();
+        
+
+DESIGN statisticalReportStockSelect {
+    NEW mainCase {
+        caption = 'Параметры отчета';
+        fill = 1;
+            NEW top {
+                horizontal = TRUE;
+                MOVE BOX(c);
+                NEW dateCase {
+                    caption = 'Даты';
+                    horizontal = TRUE;
+                    MOVE PROPERTY(objFrom) {caption = 'Дата (с)';}
+                    MOVE PROPERTY(objTo) {caption = 'Дата (по)';}
+                    
+                }
+                NEW legalEntCase{
+                    caption = 'Организация';
+                    MOVE PROPERTY(nameStatisticsLegalEntity()) {caption = 'Наименование';}
+                }
+            }
+            NEW splitStockContainer{
+                horizontal = TRUE;
+                fill = 1;
+                MOVE BOX(TREE stockGroupTree);
+                MOVE BOX(s){
+                    fill = 3;
+                } 
+            }            
+    }
+//    MOVE BOX(sk) {caption = 'Товары без групп';}
+    NEW printContainer {
+        horizontal = TRUE;
+        MOVE GROUP(print,s);
+    }
+    MOVE TOOLBARBOX;    
+}
+
+
+NAVIGATOR {
+    saleNavigator {
+        NEW FOLDER statisticsNavigator 'Статистика' BEFORE saleMasterData {
+            NEW statisticGroupTypes;
+            NEW statisticGroups;
+            NEW groupStatics;
+            NEW statisticalReportStockSelect;
+        }
+    }
+}
+
+

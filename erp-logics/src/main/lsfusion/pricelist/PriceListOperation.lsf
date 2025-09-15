@@ -1,0 +1,524 @@
+MODULE PriceListOperation;
+
+REQUIRE PriceList, LogTools;
+
+NAMESPACE PriceList;
+
+@defineLogRotate(closePriceList, 5, weekly);
+
+@defineOperation(' (прайс)');
+@defineOperationRole();
+
+skipShowEdit(PriceListLedger pl) +=  preventChangesDocument(mainRole(currentUser()),operation(pl));
+
+TABLE priceListTypeOperation(PriceListType, Operation);
+TABLE sessionPriceListTypeOperation(Session, PriceListType, Operation);
+
+change 'Изменять цены' = DATA BOOLEAN (DataPriceListType, Operation);
+orderIn 'Порядок (изм.)' = DATA INTEGER (DataPriceListType, Operation);
+show 'Показывать цены' = DATA BOOLEAN (PriceListType, Operation);
+orderShow 'Порядок (показ.)' = DATA INTEGER (PriceListType, Operation);
+
+TABLE stockOperation(Stock, Operation);
+TABLE stockGroupOperation(StockGroup, Operation);
+TABLE legalEntityOperation(LegalEntity, Operation);
+TABLE legalEntityGroupOperation(LegalEntityGroup, Operation);
+@defineOperationStock(, st, 'Склады');
+@defineOperationLegalEntity( ,legalEntity, l, 'Организации');
+
+
+
+dataLegalEntity = DATA LegalEntity (Operation);
+
+nameDefaultLegalEntity 'Организация по умолчанию' (Operation operation) = name(dataLegalEntity(operation));
+isDefault 'Организация по умолчанию' (LegalEntity legalEntity, Operation operation) =
+    dataLegalEntity(operation) == legalEntity;
+
+CONSTRAINT dataLegalEntity(Operation operation) AND NOT in(dataLegalEntity(operation), operation)
+    CHECKED BY dataLegalEntity[Operation] MESSAGE 'Организация по умолчанию должна быть в списке отмеченных организаций';
+
+@defineOperationCurrency();
+@defineOperationGroupType();
+userDefaultCurrency = DATA Currency (Operation);
+//userDefaultCurrencyOperation(operation) => inCurrencyOperation(userDefaultCurrencyOperation(operation), operation) RESOLVE RIGHT;
+calcDefaultCurrency(Operation operation) =
+    GROUP
+    MAX Currency currency IF in(currency, operation) MATERIALIZED;
+defaultCurrency(Operation operation) = OVERRIDE userDefaultCurrency(operation),
+                                               calcDefaultCurrency(operation) MATERIALIZED;
+nameDefaultCurrency 'Валюта по умолчанию' (Operation operation) = name(defaultCurrency(operation));
+isDefault 'Валюта по умолчанию' (Currency currency, Operation operation) =
+    defaultCurrency(operation) == currency;
+
+CONSTRAINT userDefaultCurrency(Operation operation) AND NOT in(userDefaultCurrency(operation), operation)
+    CHECKED BY userDefaultCurrency[Operation] MESSAGE 'Валюта по умолчанию должны быть в списке отмеченных валют';
+
+//Определение операции для прайсов
+//@defineDocumentOperationContainer(priceList, p){
+//    @defineDocumentOperationContainer(priceList, p, isPostedPriceList, nameCurrency, first){
+//    
+//        operationPriceList = ABSTRACT Operation (PriceList) MATERIALIZED;
+//        nameOperationPriceList 'Операция' = nameOperation(operationPriceList(priceList));
+//        idOperationPriceList 'ID операции' = idOperation(operationPriceList(priceList));
+//        operationUserPriceList = DATA Operation (UserPriceList);
+//        nameOperationUserPriceList 'Операция' = nameOperation(operationUserPriceList(userPriceList));
+//        idOperationUserPriceList 'ID операции' = idOperation(operationUserPriceList(userPriceList));
+//        operationPriceList(priceList) += operationUserPriceList(priceList);
+//    
+//        operationPriceListDetail 'Операция' (priceListDetail) = operationPriceList(priceListPriceListDetail(priceListDetail));
+//        operationUserPriceListDetail 'Операция' (userPriceListDetail) = operationUserPriceList(userPriceListUserPriceListDetail(userPriceListDetail));
+//    
+//        EXTEND FORM userPriceList
+//            PROPERTIES(p) nameOperationUserPriceList
+//        ;
+//    
+//        DESIGN userPriceList{
+//            first {
+//                NEW PROPERTY(nameOperationUserPriceList(p));
+//            }
+//            PROPERTY(nameOperationUserPriceList(p)) {charWidth = 30;} 
+//        }
+//        EXTEND FORM priceLists
+//            PROPERTIES(p) READONLYIF isReadonly() nameOperationPriceList BEFORE nameCurrencyPriceList(p)
+//        ;
+//    };
+//};
+    
+operation = ABSTRACT Operation (PriceList) MATERIALIZED;
+nameOperation 'Операция' = name(operation(PriceList priceList));
+idOperation 'ID операции' = id(operation(PriceList priceList));
+operation = DATA Operation (UserPriceList);
+nameOperation 'Операция' = name(operation(UserPriceList userPriceList));
+idOperation 'ID операции' = id(operation(UserPriceList userPriceList));
+operation(UserPriceList priceList) += operation(priceList);
+
+operation 'Операция' (PriceListDetail priceListDetail) = operation(priceList(priceListDetail)) MATERIALIZED;
+operation 'Операция' (UserPriceListDetail userPriceListDetail) = operation(userPriceList(userPriceListDetail));
+operation (PriceListDetail ledger) += operation(ledger);
+
+@defineOperationChangesDocument(priceList, UserPriceList, preventChangesDocument, created);
+
+overShowEditDelete(PriceList p) += showEditDeleteUser(p);
+
+@defineDocumentOperationConstraint(priceList, 'прайс', PriceList);
+@extendFormFilterRoleAccess(priceList, p, priceLists);
+
+
+EXTEND FORM userPriceList
+    PROPERTIES(p) nameOperation
+;
+
+DESIGN userPriceList{
+    first {
+        MOVE PROPERTY(nameOperation(p));
+    }
+    PROPERTY(nameOperation(p)) {charWidth = 30;} 
+}
+EXTEND FORM priceLists
+    PROPERTIES(p) READONLYIF isReadonly() BACKGROUND background(p) nameOperation BEFORE nameCurrency(p)
+;
+
+@defineDocumentOperationRole(userPriceList);
+
+in(UserPriceList priceList, DataPriceListType dataPriceListType) <- change(dataPriceListType, operation(priceList))
+    WHEN CHANGED(operation(priceList));
+orderIn(UserPriceList priceList, DataPriceListType dataPriceListType) <- orderIn(dataPriceListType, operation(priceList))
+    WHEN CHANGED(operation(priceList));
+show(UserPriceList priceList, PriceListType priceListType) <- show(priceListType, operation(priceList))
+    WHEN CHANGED(operation(priceList));
+orderShow(UserPriceList priceList, PriceListType priceListType) <- orderShow(priceListType, operation(priceList))
+    WHEN CHANGED(operation(priceList));    
+
+WHEN LOCAL CHANGED(operation(UserPriceList priceList)) AND dataLegalEntity(operation(priceList)) DO
+    company(priceList) <- dataLegalEntity(operation(priceList));
+
+WHEN LOCAL CHANGED(operation(UserPriceList priceList)) AND defaultCurrency(operation(priceList)) DO
+    currency(priceList) <- defaultCurrency(operation(priceList));
+
+copyOperation(UserPriceList priceList, UserPriceList userPriceList)  { 
+    operation(userPriceList) <- operation(priceList);
+}
+copyAbstractData(UserPriceList priceList, UserPriceList userPriceList) + {  copyOperation(priceList, userPriceList); }
+
+CONSTRAINT operation(UserPriceList priceList) AND company(priceList) AND NOT in(company(priceList), operation(priceList))
+    CHECKED BY company[UserPriceList] MESSAGE 'Компания прайса должна соответствовать ограничениям операции';
+
+groupType(UserPriceList priceList) <- IF operation(priceList) THEN groupType(operation(priceList))
+                                        ELSE SystemGroupType.skuGroupType
+    WHEN CHANGED(operation(priceList)) OR
+         SET(priceList IS UserPriceList);
+         
+doNotSetStocksUserPriceList 'Не проставлять склады по умолчанию' = DATA BOOLEAN (Operation);
+EXTEND FORM operation
+    PROPERTIES(o) doNotSetStocksUserPriceList
+;
+DESIGN operation {
+    BOX(st) {
+        MOVE PROPERTY(doNotSetStocksUserPriceList(o)) FIRST;
+    }
+}
+
+skipSetStocks = DATA LOCAL BOOLEAN (UserPriceList);
+
+WHEN LOCAL CHANGED(operation(UserPriceList priceList)) AND NOT doNotSetStocksUserPriceList(operation(priceList))
+    AND NOT skipSetStocks(priceList) DO {
+    allStocks(priceList) <- allStocks(operation(priceList));
+    dataIn(priceList, StockGroup stockGroup) <- dataIn(stockGroup, operation(priceList));
+    dataIn(priceList, Stock stock) <- dataIn(stock, operation(priceList));
+} 
+
+CONSTRAINT operation(UserPriceList priceList) AND NOT in(Stock stock, operation(priceList)) AND in(priceList, stock)
+    CHECKED BY in[PriceList,Stock] MESSAGE 'Склады прайса должны соответствовать ограничениям операции';
+
+
+showOriginalNameSku 'Наименование поставщика' = DATA BOOLEAN (Operation);
+showOriginalNameSku(UserPriceList priceList) <- showOriginalNameSku(operation(priceList))
+    WHEN CHANGED(operation(priceList));
+    
+showDateTime 'Даты действия' = DATA BOOLEAN (Operation);
+showDateTimeUser(UserPriceList priceList) <- showDateTime(operation(priceList))
+    WHEN CHANGED(operation(priceList));  
+      
+showBatch 'Партия' = DATA BOOLEAN (Operation);
+showBatchUser(UserPriceList priceList) <- showBatch(operation(priceList))
+    WHEN CHANGED(operation(priceList));    
+ 
+showCompany 'Организация строки' = DATA BOOLEAN (Operation);
+showCompanyUser(UserPriceList priceList) <- showCompany(operation(priceList))
+    WHEN CHANGED(operation(priceList));             
+         
+showOriginalIdBarcodeSku 'Штрихкод поставщика' = DATA BOOLEAN (Operation);
+showOriginalIdBarcodeSku(UserPriceList priceList) <- showOriginalIdBarcodeSku(operation(priceList))
+    WHEN CHANGED(operation(priceList));
+    
+showNotCompanyStocks 'Склады контрагентов' = DATA BOOLEAN (Operation);
+showNotCompanyStocks(UserPriceList priceList) <- showNotCompanyStocks(operation(priceList))
+    WHEN CHANGED(operation(priceList));
+show (Operation o, Stock st) =  IF showNotCompanyStocks(o) THEN st IS Stock ELSE (isCompany(st) AND o IS Operation);
+show (Operation o, StockGroup g) =  IF showNotCompanyStocks(o) THEN g IS StockGroup ELSE (countCompanyStock(g) AND o IS Operation);
+EXTEND FORM operation
+    OBJECTS pt = PriceListType
+    PROPERTIES(pt, o) change DRAW pt, orderIn DRAW pt, show, orderShow
+    PROPERTIES(pt) READONLY name, nameCurrency, objectClassName
+    FILTERGROUP filters
+        FILTER 'Показывать отмеченные' change(pt, o) 'F9'
+    PROPERTIES(l, o) isDefault AFTER in(l,o)
+    PROPERTIES(c, o) isDefault AFTER in(c,o)
+    PROPERTIES(o) nameDefaultLegalEntity, nameDefaultCurrency
+    PROPERTIES(st) READONLY nameLegalEntity
+    FILTERS show(o,stg),
+            show(o,st)
+    PROPERTIES(o) showOriginalIdBarcodeSku, showOriginalNameSku, showDateTime, showBatch, 
+                  showCompany, showNotCompanyStocks
+    
+;
+
+DESIGN operation {
+    BOX(st) {
+        NEW topSt FIRST{
+        horizontal = TRUE;
+            MOVE PROPERTY(showNotCompanyStocks(o)); 
+            MOVE PROPERTY(doNotSetStocksUserPriceList(o)) ;            
+        }           
+    }
+    headContainer {
+        NEW defaultContainer{
+            horizontal = TRUE;
+            caption = 'Параметры по умолчанию';
+            MOVE PROPERTY(nameDefaultLegalEntity(o));
+            MOVE PROPERTY(nameDefaultCurrency(o));
+        }
+    }
+    tabContainer {
+        MOVE BOX(pt) BEFORE legalEntityContainer;
+        NEW showContainer {
+            caption = 'Отображение свойств';
+            MOVE PROPERTY(showOriginalIdBarcodeSku(o));
+            MOVE PROPERTY(showOriginalNameSku(o));
+            MOVE PROPERTY(showDateTime(o));
+            MOVE PROPERTY(showBatch(o));
+            MOVE PROPERTY(showCompany(o));
+        }
+        NEW constraintContainer {
+            caption = 'Ограничения';
+        }
+        NEW paramsContainer {
+            caption = 'Параметры';
+        }
+    }
+}
+
+
+// Подсчет цен по прайс-листам
+priceListDetailB (DataPriceListType type, Sku sku, Stock stock, DATETIME dateTime, Operation operation) =
+    GROUP LAST PriceListDetail detail
+          ORDER fromDateTime(detail), detail
+          WHERE in(detail, type) AND isPosted(detail) AND in(priceList(detail),stock) AND
+                fromDateTime(detail) < dateTime AND NOT toDateTime(detail) < dateTime
+          BY sku(detail), operation(detail) COMPLEX;
+
+pricePriceListDetailB(DataPriceListType type, Sku sku, Stock stock, DATETIME dateTime, Operation operation) = 
+    price(priceListDetailB(type, sku, stock, dateTime, operation), type);
+    
+prevPricePriceListDetailB (DataPriceListType type, Sku sku, Stock stock, DATETIME dateTime, Operation operation) =
+    PREV(pricePriceListDetailB(type, sku, stock, dateTime, operation));
+
+priceListDetailA (DataPriceListType type, Sku sku, Stock stock, DATETIME dateTime, Operation operation) =
+    GROUP LAST PriceListDetail detail
+          ORDER fromDateTime(detail), detail
+          WHERE in(detail, type) AND isPosted(detail) AND in(priceList(detail),stock) AND
+                fromDateTime(detail) <= dateTime AND NOT toDateTime(detail) < dateTime
+          BY sku(detail), operation(detail) COMPLEX;
+
+
+//-- Фильтр
+filterPriceListOperation  = DATA LOCAL Operation ();
+nameFilterPriceListOperation 'Операция' = name(filterPriceListOperation()) CHARWIDTH 15;          
+filterOperation (PriceList i) = operation(i) == filterPriceListOperation() OR (i IS PriceList AND NOT filterPriceListOperation());   
+
+EXTEND FORM priceLists
+    PROPERTIES() nameFilterPriceListOperation
+    
+    FILTERS filterOperation(p)
+;
+DESIGN priceLists {
+    topFilters {
+        MOVE PROPERTY(nameFilterPriceListOperation()) BEFORE PROPERTY(nameFilterPriceListCompany());
+    }
+}
+
+NAVIGATOR {
+    priceListMasterData {
+        NEW operations;
+    }
+}
+
+@defineOperationProperty(allowRepeatSku, 'Разрешить повтор SKU', constraintContainer);
+
+contraintEqualItems(PriceListDetail d1, PriceListDetail d2) = (CHANGED(sku(d1)) OR SET(isPosted(d1))) AND isPosted(d1) AND sku(d1) == sku(d2) AND priceList(d1) == priceList(d2) AND NOT d1 == d2 AND NOT allowRepeatSku(operation(d1));
+WHEN (GROUP SUM 1 IF contraintEqualItems(PriceListDetail d1, PriceListDetail d2)) DO {
+    FOR ISTRING[255] message == (GROUP CONCAT ('Строка номер ' + index(PriceListDetail d) + ' : ' + idSku(d) + ' ' + nameSku(d) + ' ' + 'Прайс №' + number(d)) IF contraintEqualItems(d, PriceListDetail d2), '\n' ORDER d) DO {
+        cancel();
+        MESSAGE 'Внимание, в прайсе есть одинаковые товары!. \n' + message NOWAIT;
+    }
+}
+
+@defineOperationProperty(showNameCompany, 'Организация', showContainer);
+@defineOperationProperty(showContract, 'Договор', showContainer);
+@defineOperationProperty(showLabelType, 'Тип ценника', paramsContainer);
+
+showNameCompany = showNameCompany(operation(PriceList p));
+showContract = showContract(operation(PriceList p));
+showLabelType = showLabelType(operation(PriceList p));
+
+EXTEND FORM userPriceList
+    PROPERTIES(p) SHOWIF showNameCompany(p) nameCompany, nameCompanyStock
+;
+
+DESIGN userPriceList{
+    GROUP(documentPrm,p) {
+        MOVE PROPERTY(nameCompany(p)) AFTER PROPERTY(nameCurrency(p));
+        MOVE PROPERTY(nameCompanyStock(p)) AFTER PROPERTY(nameCompany(p));
+    }    
+}
+
+WHEN LOCAL FORMS userPriceList CHANGED(operation(UserPriceList p)) AND NOT isPosted(p) AND NOT showNameCompany(operation(p)) DO {
+    company(p) <- NULL;
+    companyStock(p) <- NULL;
+}
+
+@defineOperationProperty(countDaysToExcludePriceLists, 'Кол-во дней через которое прайс с датой окончания исключается из регистра', INTEGER, paramsContainer);
+
+// Установка даты действия по для прайсов
+
+setToDateTime 'Установить дату действия по' (UserPriceList p)  { 
+    LOCAL toDateTime = DATETIME();
+    
+    toDateTime() <- [ GROUP MAX (OVERRIDE [ GROUP MIN fromDateTime(UserPriceListDetail ud) IF isPosted(userPriceList(ud)) AND NOT PREV(toDateTime(ud)) 
+                                                        AND in(ud, DataPriceListType t) AND in(ud, Stock st) AND fromDateTime(ud) > DATETIME dt 
+                                                    BY sku(ud), t, st, dt](sku(UserPriceListDetail d), DataPriceListType t, Stock s, fromDateTime(d)), 2040_01_01_00:00) 
+                                  IF in(d, t) AND in(d, s) 
+                             BY userPriceList(d)](p);
+    IF toDateTime() < 2040_01_01_00:00 THEN {
+        toDate(p) <- DATE(toDateTime());
+        toTime(p) <- TIME(toDateTime());
+    }
+}
+
+skipExclude = ABSTRACT VALUE BOOLEAN (PriceListDetail);
+isToExclude(PriceListDetail d) = toDate(d) < subtract(currentDate(), countDaysToExcludePriceLists(operation(d))) AND NOT exclude(d) AND countDaysToExcludePriceLists(operation(d)) AND NOT skipExclude(d);
+
+excludePriceListsToDate 'Исключить прайсы с датой окончания из регистра до даты' ()  {
+    FOR [GROUP SUM 1 IF isToExclude(PriceListDetail d) BY priceList(d)](PriceList p) DO NEWSESSION {
+        exclude(UserPriceListDetail d) <- TRUE WHERE userPriceList(d) = p AND isToExclude(d);
+        APPLY;
+    }
+}
+
+EXTEND FORM options PROPERTIES() excludePriceListsToDate;
+DESIGN options { price { MOVE PROPERTY(excludePriceListsToDate()); } }
+
+clearApplicationLog () + { 
+    NEWSESSION {
+        excludePriceListsToDate();
+    } 
+}
+
+daysToClosePriceList 'Кол-во дней через которое прайс исключается из регистра' = DATA INTEGER ();
+priceListTypeToClosePriceList  = DATA DataPriceListType();
+nameOperationToClosePriceList 'Вид цен для исключения из регистра прайсов с компанией' = name(priceListTypeToClosePriceList());
+
+checkClosePriceListInterval 'Пропускать проверку (дней)' = DATA INTEGER ();
+
+checkCloseDate = DATA DATE (UserPriceListDetail);
+
+closePriceLists 'Исключить прайсы с компанией из регистра до даты' () {
+    NEWSESSION {
+        FOR fromDate(UserPriceListDetail d) < subtract(currentDate(), daysToClosePriceList()) AND in(d, priceListTypeToClosePriceList()) AND company(d)
+            AND NOT exclude(d) AND NOT checkCloseDate(d) >= subtract(currentDate(), checkClosePriceListInterval()) ORDER fromDateTime(d), d DO {
+            
+            LOCAL notSkip = BOOLEAN ();
+            IF active(sku(d)) THEN {
+                FOR in(userPriceList(d), Stock s) AND active(s) AND in(d, DataPriceListType t) DO {
+                    IF prevPriceListLedgerA(t, sku(d), s, company(d), currentDateTime()) == d OR prevPriceListLedgerA(t, sku(d), s, company(d), 2040_01_01_00:00) == d THEN {
+                        checkCloseDate(d) <- currentDate();
+                        IF (GROUP SUM 1 IF CHANGED(checkCloseDate(UserPriceListDetail dd))) > 4999 THEN {
+                            logToFile('closePriceList',CONCAT '-', 'APPLY');
+                            APPLY;
+                        }
+                        notSkip() <- TRUE;
+                        logToFile('closePriceList', CONCAT '-', 'SKIP', date(d), number(d), nameCompany(d), idBarcodeSku(d), name(s), name(t));
+                        BREAK;
+                    }
+                }
+            }
+            
+            IF NOT notSkip() THEN {
+                exclude(d) <- TRUE;
+                logToFile('closePriceList', CONCAT '-', 'CLOSE', date(d), number(d), nameCompany(d), idBarcodeSku(d));
+                IF (GROUP SUM 1 IF CHANGED(exclude(UserPriceListDetail dd))) > 49 THEN {
+                    logToFile('closePriceList',CONCAT '-', 'APPLY');
+                    APPLY;
+                }
+            }
+        }
+        
+        APPLY;
+    }
+}
+
+operationToClosePriceListNotCompany  = DATA Operation();
+nameOperationToClosePriceListNotCompany 'Операция для исключения из регистра прайсов без компании' = name(operationToClosePriceListNotCompany());
+
+closePriceListsNotCompany 'Исключить прайсы без компании из регистра до даты' () {
+    NEWSESSION {
+        FOR fromDate(UserPriceListDetail d) < subtract(currentDate(), daysToClosePriceList()) AND operation(d) == operationToClosePriceListNotCompany() AND NOT company(d)
+                AND NOT exclude(d) AND NOT checkCloseDate(d) >= subtract(currentDate(), checkClosePriceListInterval()) ORDER d DO {
+            
+            LOCAL notSkip = BOOLEAN ();
+            IF active(sku(d)) THEN {
+                FOR in(userPriceList(d), Stock s) AND active(s) AND in(d, DataPriceListType t) DO {
+                    IF prevPriceListLedgerB(t, sku(d), s, currentDateTime()) == d OR prevPriceListLedgerA(t, sku(d), s, 2040_01_01_00:00) == d THEN {
+                        checkCloseDate(d) <- currentDate();
+                        IF (GROUP SUM 1 IF CHANGED(checkCloseDate(UserPriceListDetail dd))) > 4999 THEN {
+                            logToFile('closePriceList',CONCAT '-', 'APPLY');
+                            APPLY;
+                        }
+                        notSkip() <- TRUE;
+                        logToFile('closePriceList', CONCAT '-', 'SKIP', date(d), number(d), idBarcodeSku(d), name(s), name(t));
+                        BREAK;
+                    }
+                }
+            }
+            
+            IF NOT notSkip() THEN {
+                exclude(d) <- TRUE;
+                logToFile('closePriceList', CONCAT '-', 'CLOSE', date(d), number(d), idBarcodeSku(d));
+                IF (GROUP SUM 1 IF CHANGED(exclude(UserPriceListDetail dd))) > 49 THEN {
+                    logToFile('closePriceList',CONCAT '-', 'APPLY');
+                    APPLY;
+                }
+            }
+        }
+        
+        APPLY;
+    }
+}
+
+EXTEND FORM options PROPERTIES () daysToClosePriceList, checkClosePriceListInterval, nameOperationToClosePriceList, closePriceLists,
+    nameOperationToClosePriceListNotCompany, closePriceListsNotCompany
+;
+
+DESIGN options {
+    price {
+        NEW closePriceList{
+            caption = 'Очистка регистра цен';
+            MOVE PROPERTY (daysToClosePriceList());
+            MOVE PROPERTY (checkClosePriceListInterval());
+            MOVE PROPERTY (nameOperationToClosePriceList());
+            MOVE PROPERTY (closePriceLists());
+            MOVE PROPERTY (nameOperationToClosePriceListNotCompany());
+            MOVE PROPERTY (closePriceListsNotCompany());
+        }
+    }
+}
+
+nameOperation 'Операция' (PriceListDetail priceListDetail) = name(operation(priceListDetail));
+
+EXTEND FORM movementPriceSkuStocks
+    OBJECTS d = (d = PriceListDetail, sd = Stock)
+    PROPERTIES READONLY isPosted(d), exclude(d), seriesNumber(d), name(sd), nameOperation(d), fromDateTime(d), toDateTime(d), namePriceListType(d), price(d)
+    ORDERS name(sd), fromDateTime(d) DESC
+    FILTERS sku(d) == s,
+            in(d,sd)
+;
+
+DESIGN movementPriceSkuStocks {
+    BOX {
+        NEW tab AFTER BOX(pp){
+            tabbed = TRUE;
+            fill = 1;
+            MOVE BOX(pp);
+            MOVE BOX(d);
+        }       
+    }
+}
+
+EXTEND FORM movementPriceSkuStock
+    OBJECTS d = PriceListDetail
+    PROPERTIES READONLY isPosted(d), exclude(d), seriesNumber(d), nameOperation(d), fromDateTime(d), toDateTime(d), namePriceListType(d), price(d), nameBatch(d)
+    ORDERS fromDateTime(d) DESC
+    FILTERS sku(d) == s,
+            in(d,st)    
+;
+
+DESIGN movementPriceSkuStock {
+    BOX {
+        NEW tab AFTER BOX(pp){
+            tabbed = TRUE;
+            fill = 1;
+            MOVE BOX(pp);
+            MOVE BOX(d);
+        }       
+    }
+}
+
+EXTEND FORM movementPriceSkuStockSupplier
+    OBJECTS d = PriceListDetail
+    PROPERTIES READONLY isPosted(d), exclude(d), seriesNumber(d), nameOperation(d), nameCompany(d), fromDateTime(d), toDateTime(d), namePriceListType(d), price(d)
+    ORDERS fromDateTime(d) DESC
+    FILTERS sku(d) == s,
+            in(d,st),
+            dialogSupplier() == company(d) OR NOT dialogSupplier() 
+;
+
+DESIGN movementPriceSkuStockSupplier {
+    BOX {
+        NEW tab AFTER BOX(pp){
+            tabbed = TRUE;
+            fill = 1;
+            MOVE BOX(pp);
+            MOVE BOX(d);
+        }       
+    }
+}

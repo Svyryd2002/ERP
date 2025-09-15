@@ -1,0 +1,716 @@
+MODULE Range;
+
+REQUIRE Store, Sku, Barcode, PriceListStore, EmployeeSku, PriceListDashboardStore, SaleLedger, PurchasePack;
+
+// Уровни ассортимента
+
+NAVIGATOR {
+    retailNavigator {
+        NEW FOLDER retailRangeNavigator 'Управление ассортиментом' {
+        }
+    }
+}
+
+// Ассортименты
+CLASS Range 'Ассортимент';
+TABLE range(Range);
+
+@defineExternalizable(range, STRING[100]);
+
+name 'Название' = DATA ISTRING[100] (Range) INDEXED MATCH IN id;
+
+TABLE rangeSkuGroup(Range, SkuGroup);
+inData 'Вкл' = DATA BOOLEAN (Range, SkuGroup);
+
+countSkuGroup 'Кол-во групп' (Range r) = GROUP SUM 1 IF inData(r, SkuGroup g) MATERIALIZED; 
+
+inParent (Range range, SkuGroup parent) = GROUP
+                              SUM 1 IF inData(range, SkuGroup child) AND isParent(child, parent) MATERIALIZED;
+
+inChild (Range range, SkuGroup child) = GROUP
+                              SUM 1 IF inData(range, SkuGroup parent) AND isParent(child, parent) MATERIALIZED;
+                              
+inChild (Range range, Sku sku) = inChild(range, skuGroup(sku)); 
+
+quantityChildWith (SkuGroup skuGroup, Range range) = GROUP SUM 1 IF inData(range, SkuGroup childSkuGroup) AND isParent(childSkuGroup, skuGroup) MATERIALIZED;
+quantityParentWith (SkuGroup skuGroup, Range range) = GROUP SUM 1 IF inData(range, SkuGroup parentSkuGroup) AND isParent(skuGroup, parentSkuGroup) MATERIALIZED; 
+
+backgroundIn 'Цвет' (Range range, SkuGroup skuGroup) = CASE 
+    WHEN inData(range, skuGroup) THEN RGB(0,0,0)
+    WHEN quantityChildWith (skuGroup,range) != descendantNumber(skuGroup) AND NOT quantityParentWith (skuGroup,range) THEN RGB(203,203,203);    
+
+overIn 'Вкл' (Range r, SkuGroup sg)  = OVERRIDE inData(r, sg), TRUE IF inChild(r, sg) ; 
+
+daysToRevision 'Дней до пересмотра' = DATA INTEGER (Range);
+
+inactive 'Неактивная' = DATA BOOLEAN (Range);
+
+FORM range 'Ассортиментная матрица'
+    OBJECTS r = Range PANEL
+    PROPERTIES(r) name, daysToRevision, inactive
+
+    TREE skuTree sg = SkuGroup PARENT parent(sg)
+    PROPERTIES READONLY order(sg), skuGroupName = name(sg)
+    PROPERTIES overIn(r, sg) BACKGROUND backgroundIn(r, sg)
+    ORDERS order(sg), skuGroupName
+    
+    FILTERGROUP inactive FILTER 'Активные' active(sg) 'F6' DEFAULT
+
+    EDIT Range OBJECT r
+;
+
+DESIGN range {
+    NEW pane {
+        fill = 1;
+        MOVE PANEL(r);
+        NEW tabs {
+            fill = 1;
+            tabbed = TRUE;
+            NEW options {
+                caption = 'Настройки';
+                fill = 1;
+                MOVE BOX(TREE skuTree) {
+                    fill = 1;
+                }
+            }
+        }
+    }
+    MOVE TOOLBARBOX;
+}
+
+@extendFormFilterSkuGroupAccess(range, sg);
+
+showShow = ABSTRACT BOOLEAN (Range);
+showEdit (Range r) = r IS Range AND NOT showShow(r);
+
+skipNew = ABSTRACT BOOLEAN (Range);
+showNew (Range r) = NOT skipNew(r);
+
+backgroundRange = ABSTRACT COLOR (Range);
+
+FORM ranges 'Ассортиментные матрицы'
+    OBJECTS d = DATE PANEL
+    PROPERTIES(d) date = VALUE
+
+    TREE skuTree sg = SkuGroup PARENT parent(sg)
+    PROPERTIES READONLY order(sg), skuGroupName = name(sg)
+    FILTERGROUP inactive FILTER 'Активные' active(sg) 'F6' DEFAULT
+    ORDERS order(sg), skuGroupName
+    
+    OBJECTS r = Range
+    PROPERTIES(r) READONLY name BACKGROUND backgroundRange(r)
+    PROPERTIES READONLYIF isReadonly() inactive(r) BACKGROUND backgroundRange(r)
+    PROPERTIES(r) NEWSESSION newR = NEW SHOWIF showNew(r), editR = EDIT SHOWIF showEdit(r) 
+    FILTERS inParent(r, sg) OR NOT countSkuGroup(r)
+    ORDERS name(r)
+    FILTERGROUP active FILTER 'Активные' NOT inactive(r) DEFAULT
+    
+    LIST Range OBJECT r
+;
+
+show 'Просмотреть' (Range r)   { 
+    NEWSESSION{
+        SHOW range OBJECTS r = r DOCKED READONLY;
+    }   
+}TOOLBAR;
+
+EXTEND FORM ranges 
+    PROPERTIES show(r) SHOWIF showShow(r) BEFORE editR, DELETE(r) NEWSESSION SHOWIF showEdit(r)
+;
+
+DESIGN ranges {
+    MOVE BOX(d);
+    NEW pane {
+        fill = 1;
+        horizontal = TRUE;
+        MOVE BOX(TREE skuTree) { caption = 'Группы товаров';}
+        MOVE BOX(r) {
+            fill = 2;        
+        }
+    }
+    MOVE TOOLBARBOX;
+}
+@extendFormEditable(ranges);
+countSkuGroup 'Кол-во групп' (Employee e, Range r) = GROUP SUM 1 IF inData(r, SkuGroup g) AND countAccess(e, g); 
+EXTEND FORM ranges FILTERS (r IS Range AND NOT ( limitAccessSkuGroup(currentUser()) AND countSkuGroup(r))) OR countSkuGroup(currentUser(), r);
+
+NAVIGATOR {
+    retailRangeNavigator {
+        NEW ranges;
+    }
+}
+
+// Версии
+
+CLASS RangeRev 'Версия ассортиментной матрицы';
+TABLE rangeRev(RangeRev);
+TABLE sessionRangeRev(Session, RangeRev);
+
+dateTime 'Действует (с)' = DATA DATETIME (RangeRev) IN id;
+dateTime(RangeRev v) <- currentDateTime() WHEN SET(v IS RangeRev);
+
+date 'Действует (с)' (RangeRev v) = toDate(dateTime(v)) MATERIALIZED;
+
+range 'Ассортиментная матрица' = DATA Range(RangeRev) NONULL DELETE AUTOSET;  
+nameRange 'Ассортиментная матрица'(RangeRev v) = name(range(v)) IN id;
+
+INDEX range(RangeRev v), date(v), v;
+
+prevRangeRev 'Предыдущая версия' (RangeRev v) = PARTITION PREV v ORDER dateTime(v), v BY range(v) MATERIALIZED;
+dateTimePrevRangeRev 'Предыдущая версия' (RangeRev v) = dateTime(prevRangeRev(v));
+datePrevRangeRev 'Предыдущая версия' (RangeRev v) = DATE(dateTimePrevRangeRev(v));
+
+rangeRev 'Версия' = GROUP LAST RangeRev rev
+                                       ORDER date(rev), rev
+                                       WHERE date(rev) <= (DATE date AS DATE)
+                                       BY range(rev), date COMPLEX;
+
+rangeRev (Range r) = GROUP LAST RangeRev rev ORDER dateTime(rev), rev BY range(rev) MATERIALIZED;
+isLast (RangeRev v) = rangeRev(range(v)) = v MATERIALIZED;
+                           
+filterSupplier = DATA LOCAL LegalEntity();
+nameFilterSupplier 'Поставщик' = name(filterSupplier());
+
+retailPriceA 'Розничная цена (управленческая)' (Sku s, DepartmentStore d, RangeRev v) =  
+    retailPriceA(s, d, dateTime(v));
+
+markupA 'Розничная цена (надбавка)' (BasePriceListType pt, Sku s, DepartmentStore d, RangeRev v) =
+    markupPriceA(pt, s, d, dateTime(v));
+
+valueVAT 'НДС, %' (Sku s, Stock d, RangeRev v) =
+    valueVAT(s, d, date(v));
+
+priceA 'Цена' (LedgerPriceListType pt, Sku s, Stock st, RangeRev v)=  
+    priceA(pt, s, st, dateTime(v));
+
+nameCompanyA 'Поставщик' (LedgerPriceListType pt, Sku s, Stock st, RangeRev v)=  
+    nameCompanyA(pt, s, st, dateTime(v));
+
+
+currentBalanceDepartments 'Остаток (все магазины)' (Sku sku) = GROUP  SUM currentBalance(sku, DepartmentStore stock) IF stock IS DepartmentStore;
+quantitySoldDepartments 'Продано за интервал (кол-во) (все магазины)' (Sku sku, DATE dateFrom, DATE dateTo) = GROUP
+        SUM
+        quantitySold(sku, DepartmentStore stock, DATE date) IF date >= dateFrom AND date <= dateTo AND stock IS DepartmentStore;
+sumSoldDepartments 'Продано за интервал (сумма) (все магазины)' (Sku sku, DATE dateFrom, DATE dateTo) = GROUP
+        SUM
+        sumSold(sku, DepartmentStore stock, DATE date) IF date >= dateFrom AND date <= dateTo AND stock IS DepartmentStore;
+
+currentBalance 'Остаток (все магазины)' (Sku sku, store) = GROUP SUM currentBalance(sku, DepartmentStore stock) IF stock IS DepartmentStore  BY store(stock);
+quantitySold 'Продано за интервал (кол-во)' (store, Sku sku, DATE dateFrom, DATE dateTo) = GROUP SUM
+        quantitySold(sku, DepartmentStore stock, DATE date) IF date >= dateFrom AND date <= dateTo AND stock IS DepartmentStore
+        BY store(stock);
+sumSold 'Продано за интервал (сумма)' (store, Sku sku, DATE dateFrom, DATE dateTo) = GROUP SUM
+        sumSold(sku, DepartmentStore stock, DATE date) IF date >= dateFrom AND date <= dateTo AND stock IS DepartmentStore
+        BY store(stock);
+
+dateTimeLastMoved 'Время последнего движения' = GROUP MAX dateTimeLastMoved (Sku sku, DepartmentStore stock) BY sku, store(stock);
+dateLastMoved 'Дата последнего движения'= toDate(dateTimeLastMoved(Sku s,Store st));
+                                                                                       
+hasSkus 'Кол-во наименований по всему поставщику' (RangeRev v, supplier, LedgerPriceListType pt, Stock d) = GROUP SUM 1 IF inChild(range(v), Sku sku) 
+    BY companyA(pt, sku, d, dateTime(v));
+    
+lastOrderBatch (Sku sku, store) =
+    GROUP LAST lastOrderBatch(sku, DepartmentStore stock)
+        ORDER dateTimeLastOrderBatch(sku, stock), lastOrderBatch(sku, stock)
+        WHERE lastOrderBatch(sku, stock)
+        BY store(stock);
+dateTimeLastOrderBatch 'Дата последнего прихода' (Sku sku,Store store) = dateTime(lastOrderBatch(sku,store));
+dateLastOrderBatch 'Дата последнего прихода'= toDate(dateTimeLastOrderBatch(Sku s,Store st));
+
+nameSupplierLastBatch 'Последний поставщик' (Sku sku,Store store) = nameSupplier(lastOrderBatch(sku,store)) CHARWIDTH 15;
+
+dateRangeRev 'Дата последней версии' (Range r) = date(rangeRev(r));
+dateRevision 'Дата пересмотра' (Range r) = sum(dateRangeRev(r), daysToRevision(r));
+
+EXTEND FORM ranges 
+    PROPERTIES READONLY dateRevision(r) BACKGROUND backgroundRange(r)
+    FILTERGROUP revision FILTER 'Требуется пересмотр' dateRevision(r) <= currentDate()
+;
+
+FORM currentBalanceSku 'Текущие остатки'
+    OBJECTS s = Sku PANEL 
+    PROPERTIES name(s) READONLY 
+        
+    OBJECTS st = Store
+    PROPERTIES  READONLY name(st), currentBalance(s,st), dateTimeLastMoved(s,st), dateTimeLastOrderBatch(s,st)
+    FILTERS currentBalance(s,st)
+;
+reviewCurrentBalance (Sku sku)  { SHOW currentBalanceSku OBJECTS s=sku ; }
+
+FORM soldStoreSkuDateFromTo 'Продажи по магазинам'
+    OBJECTS s = Sku PANEL 
+    PROPERTIES name(s) READONLY 
+    OBJECTS dates = (dFrom = DATE , dTo = DATE) PANEL
+    PROPERTIES READONLY valFrom = VALUE(dFrom), valTo = VALUE(dTo)
+        
+    OBJECTS st = Store
+    PROPERTIES  READONLY name(st), quantitySold(st,s,dFrom,dTo), sumSold(st,s,dFrom,dTo)
+    FILTERS quantitySold(st,s,dFrom,dTo) OR sumSold(st,s,dFrom,dTo)
+;
+reviewSoldStoreDate (Sku sku, DATE dFrom, DATE dTo)  { SHOW soldStoreSkuDateFromTo OBJECTS s=sku, dFrom=dFrom, dTo=dTo ; }
+
+
+FORM rangeRevSelectSuppliers 'Выбор поставщика'
+    OBJECTS v = RangeRev PANEL
+    OBJECTS p = PriceListType PANEL
+    OBJECTS d = Stock PANEL
+    
+    OBJECTS l = LegalEntity
+    PROPERTIES(l) READONLY name
+    FILTERS hasSkus(v, l, p, d)
+;
+
+changeNameFilterSupplier(RangeRev v, PriceListType p, Stock d)  { 
+    DIALOG rangeRevSelectSuppliers OBJECTS v = v, p = p, d = d, l = filterSupplier() INPUT NULL DO
+        filterSupplier() <- l;
+}
+
+backgroundRange = ABSTRACT CASE COLOR (Sku);
+backgroundRange = ABSTRACT CASE COLOR (RangeRev, Sku);
+
+skipSwowDepartment = ABSTRACT BOOLEAN (RangeRev);
+swowDepartment (RangeRev v) = v IS RangeRev AND NOT skipSwowDepartment(v);
+
+FORM rangeRev 'Версия ассортиментной матрицы'
+    OBJECTS v = RangeRev PANEL
+    PROPERTIES(v) dateTime
+
+    OBJECTS pt = DataPriceListType PANEL
+    PROPERTIES(pt) SELECTOR name[PriceListType]
+
+    OBJECTS d = Stock PANEL
+    PROPERTIES(d) SELECTOR name SHOWIF swowDepartment(v)
+    FILTERS isCompany(d)
+
+    PROPERTIES() nameFilterSupplier ON CHANGE changeNameFilterSupplier(v, pt, d) 
+
+    OBJECTS dates = (dFrom = DATE , dTo = DATE) PANEL
+    PROPERTIES valFrom = VALUE(dFrom), valTo = VALUE(dTo)
+          
+    OBJECTS s = Sku
+    PROPERTIES(s) READONLY BACKGROUND backgroundRange(v, s) idBarcode, id SHOWIF showIDs(), 
+                  name ON CONTEXTMENU showMovementSku(s, d) ON CONTEXTMENU showMovementPriceSku(s, d), nameUOM, namePriceSegment
+                  
+    PROPERTIES(s) amountPack ON CHANGE changePack(s) 
+    PROPERTIES READONLY    SHOWIF swowDepartment(v)  
+                           nameCompanyA(pt, s, d, v),
+                           priceA(pt, s, d, v),
+                           retailPriceA(s, d, v) GRID,
+                           markup(s, d) GRID,
+                           valueVAT(s, d, v),
+                           markupA(pt, s, d, v) GRID
+
+    PROPERTIES READONLY SHOWIF swowDepartment(v) currentBalance(s,d), quantitySold(s,d,dFrom,dTo), sumSold(s,d,dFrom,dTo)
+    PROPERTIES currentBalanceDepartments(s) ON CHANGE reviewCurrentBalance(s), quantitySoldDepartments(s,dFrom,dTo) ON CHANGE reviewSoldStoreDate(s, dFrom, dTo), 
+               sumSoldDepartments(s,dFrom,dTo) ON CHANGE reviewSoldStoreDate(s, dFrom, dTo)               
+                 
+    FILTERS inChild(range(v), s),
+            (filterSupplier() AND priceA(pt, s, d, filterSupplier(), dateTime(v))) OR 
+                (s IS Sku AND NOT filterSupplier())
+    
+    FILTERGROUP active 
+        FILTER 'Активный' active(s) 'F11' DEFAULT
+    
+    ORDERS name(s)
+            
+    OBJECTS store = Store
+    PROPERTIES  READONLY name(store), nameStoreType(store), currentBalance(s,store), dateLastMoved(s,store), 
+                dateLastOrderBatch(s,store), nameSupplierLastBatch(s,store),
+                quantitySold(store,s,dFrom,dTo), sumSold(store,s,dFrom,dTo)
+    ORDERS nameStoreType(store)
+    FILTERS quantitySold(store,s,dFrom,dTo) OR sumSold(store,s,dFrom,dTo) OR currentBalance(s,store)         
+    FILTERGROUP activeStore 
+        FILTER 'Активный' active(store) 'F11' DEFAULT
+                
+          
+    EDIT RangeRev OBJECT v
+;
+
+dataDefaultDaysSoldInterval = DATA INTEGER ();
+defaultDaysSoldInterval 'Число дней реализации для ассортиментных матриц' = OVERRIDE dataDefaultDaysSoldInterval(), 30;
+
+defaultDepartmentStore = DATA DepartmentStore();
+nameDefaultDepartmentStore 'Отдел магазина для ассортиментных матриц по умолчанию' = name(defaultDepartmentStore());
+
+EXTEND FORM options
+    PROPERTIES() nameDefaultDepartmentStore, defaultDaysSoldInterval
+;
+DESIGN options {
+    pane {
+        NEW range {
+            caption = 'Ассортиментные матрицы';
+            MOVE PROPERTY(nameDefaultDepartmentStore());
+            MOVE PROPERTY(defaultDaysSoldInterval());
+        }
+    }
+}
+
+EXTEND FORM rangeRev
+    EVENTS ON INIT {
+            SEEK rangeRev.dFrom = MAX datePrevRangeRev(v), sum(currentDate(), -defaultDaysSoldInterval()); 
+    }
+;
+
+seekDefaultDepartmentStore  { SEEK rangeRev.d = defaultDepartmentStore(); }
+EXTEND FORM rangeRev
+    EVENTS ON INIT seekDefaultDepartmentStore()
+;
+
+seekDefaultPriceListType  { SEEK rangeRev.pt = defaultPriceListType(); }
+EXTEND FORM rangeRev
+    EVENTS ON INIT seekDefaultPriceListType()
+;
+overCopy  ABSTRACT LIST ( RangeRev, RangeRev);
+copy 'Копировать'(RangeRev pr)  { 
+	NEWSESSION {
+	    NEW r = RangeRev {
+	        range(r) <- range(pr);
+	        overCopy(r,pr);
+	        SHOW rangeRev OBJECTS v = r DOCKED;
+	    }
+	}
+} TOOLBAR;
+
+saved 'Сохранена' (Range r) = PREV(r IS Range);
+
+skipShowEdit = ABSTRACT VALUE BOOLEAN (RangeRev);
+skipShowDelete = ABSTRACT VALUE BOOLEAN (RangeRev);
+
+showEdit (RangeRev v)  = v IS RangeRev AND NOT skipShowEdit(v);
+showDelete (RangeRev v) = v IS RangeRev AND NOT skipShowDelete(v); 
+
+show 'Просмотреть' (RangeRev v)  { 
+    NEWSESSION {
+        SHOW rangeRev OBJECTS v = v DOCKED READONLY;
+    }
+} TOOLBAR;
+
+EXTEND FORM range
+    
+    OBJECTS v = RangeRev LAST
+    PROPERTIES(v) READONLY dateTime
+    PROPERTIES(v) NEWSESSION SHOWIF saved(r) NEW SHOWIF showEdit(r), editv = EDIT SHOWIF showEdit(v), deletev = DELETE SHOWIF showDelete(v)
+    PROPERTIES(v)            SHOWIF saved(r) show, copy SHOWIF showEdit(r)
+    FILTERS range(v) == r
+    ORDERS dateTime(v)
+;
+
+DESIGN range {
+    tabs {
+        MOVE BOX(v) FIRST {
+            caption = 'Версии';
+        }
+    }
+}
+
+
+createRangeRev 'Создать версию'(Range range, DATE date)  { 
+	NEWSESSION {
+	    LOCAL rev = RangeRev();
+	    rev () <- rangeRev(range, date);
+	
+	    NEW v = RangeRev {
+	        range(v) <- range;
+	        overCopy(v,rev ());
+	        //level(v, Sku s) <- level(rev(), s);
+	        SHOW rangeRev OBJECTS v=v DOCKED;
+	    }
+	}
+} TOOLBAR;
+
+EXTEND FORM ranges
+    OBJECTS pt = DataPriceListType PANEL
+    PROPERTIES(pt) SELECTOR name[PriceListType]
+
+    OBJECTS ds = DepartmentStore PANEL
+    PROPERTIES(ds) SELECTOR name
+    FILTERS isCompany(ds)
+    
+    OBJECTS r1 = Range
+    PROPERTIES(r1) READONLY name
+    FILTERS inParent(r1, sg) OR NOT countSkuGroup(r1)       
+    
+    PROPERTIES  createRangeRev(r1,d)     
+;
+
+DESIGN ranges {
+    pane {
+        fill = 1;
+        horizontal = TRUE;
+        MOVE BOX(TREE skuTree) { caption = 'Группы товаров';}
+        NEW tab {
+            fill = 2;   
+            tabbed = TRUE;
+            NEW range{
+                caption = 'Ассортимент';
+                MOVE BOX(r);                
+            }
+            NEW supplier{
+                caption = 'Без поставщиков';
+                fill = 1;
+                NEW topTab {
+                    horizontal = TRUE;
+                    MOVE BOX(pt);
+                    MOVE BOX(ds);
+                }
+                MOVE BOX(r1) {
+                    GRID(r1) { 
+                        height = 100;
+                    }
+                }
+            }
+            
+        }        
+    }
+}
+EXTEND FORM ranges FILTERS (r1 IS Range AND NOT limitAccess(currentUser())) OR countSkuGroup(currentUser(), r1);
+
+
+@extendFormFilterSkuGroupAccess(ranges, sg);
+
+countRange 'В ассортименте' = ABSTRACT INTEGER (Sku, Stock, DATE);
+
+in 'В ассортименте' = ABSTRACT BOOLEAN (Sku, Range, Store, DATE);
+countRange 'В ассортименте' (Sku s,Store st,DATE d) = GROUP SUM 1 IF in(s, Range r, st, d);
+countRange 'В ассортименте' (Sku s, DepartmentStore ds, DATE d) = countRange(s, store(ds), d);
+
+countRange (Sku s, DepartmentStore st, DATE d) += countRange(s, st, d);
+
+in 'В ассортименте' (Sku sku, Range range, Store store) = in(sku, range, store, currentDate());
+
+ranges 'Ассортиментные матрицы' (Sku s, DepartmentStore ds, DATE d) = GROUP CONCAT name(Range r) IF in(s, r, store(ds), d) ,', ' ORDER r CHARWIDTH 30;
+
+nameGroup 'Включенные группы'(Range r) = GROUP CONCAT name(SkuGroup g) IF inData(r,g), ',' ORDER name(g) CHARWIDTH 50 ;
+
+EXTEND FORM ranges PROPERTIES READONLY nameGroup(r) BACKGROUND backgroundRange(r);
+
+EXTEND FORM ranges 
+    OBJECTS s = Sku
+    PROPERTIES(s) READONLY idBarcode, id SHOWIF showIDs(),name, nameUOM, amountPack
+;
+
+DESIGN ranges {
+    range{
+        MOVE BOX(s);
+    }
+}
+
+filterStoreType  = DATA LOCAL StoreType();
+nameFilterStoreType 'Формат' = name(filterStoreType());          
+filterStoreType (Store st) = storeType(st) == filterStoreType() OR NOT filterStoreType(); 
+
+backgroundStoreRange = ABSTRACT CASE COLOR (Sku, Stock);       
+
+FORM storeRange 'Ассортимент магазинов'
+    OBJECTS d = DATE PANEL
+    PROPERTIES(d) VALUE
+     
+    TREE skuTree sg = SkuGroup PARENT parent(sg)
+    PROPERTIES READONLY order(sg), skuGroupName = name(sg)
+    FILTERGROUP inactive FILTER 'Активные' active(sg) 'F6' DEFAULT
+    ORDERS order(sg), skuGroupName
+
+    // По магазинам
+    OBJECTS st = Store GRID 
+    PROPERTIES READONLY name(st), nameStoreType(st), orderNumber(st)
+//    ORDERS nameStoreType(st), name(st)
+    ORDERS orderNumber(st), name(st)
+    FILTERS active(st),
+            filterStoreType(st)   
+            
+    PROPERTIES() nameFilterStoreType          
+
+    OBJECTS sr = Range
+    PROPERTIES(sr) READONLY name
+    //PROPERTIES nameOverLevel(sr, st, d) BACKGROUND backgroundLevel(sr, st, d) ON CHANGE changeLevel(sr, st, d) ON CHANGEWYS changeWYSLevel(sr, st, d) COLUMNS (st) HEADER name(st)
+    //PROPERTIES countSku(sr, st, d) COLUMNS (st) HEADER name(st) 
+    ORDERS name(sr)
+    FILTERS inParent(sr, sg) OR NOT countSkuGroup(sr)
+    FILTERGROUP active FILTER 'Активные' NOT inactive(sr) DEFAULT
+
+    OBJECTS ss = Sku GRID 
+    PROPERTIES(ss) READONLY BACKGROUND backgroundRange(ss) idBarcode, name, nameUOM
+    //PROPERTIES READONLY nameLevel(sr, ss, d)
+    PROPERTIES(ss, st, d) READONLY countRange COLUMNS (st) HEADER name(st)
+    //ORDERS nameLevel(sr, ss, d), name(ss)
+    //FILTERS level(sr, ss, d)
+
+    // -------------- Ассортимент магазина ------------------ //
+    OBJECTS ds = Store PANEL
+    PROPERTIES (ds) name SELECTOR
+
+    TREE treeGroup g=SkuGroup PARENT parent(g)
+    PROPERTIES READONLY order(g), name(g)
+    ORDERS order(g), name(g)
+    FILTERGROUP inactiveD FILTER 'Активные' active(g) 'F6' DEFAULT
+
+    OBJECTS depStore = DepartmentStore
+
+    OBJECTS sk = Sku 
+    PROPERTIES (sk) BACKGROUND backgroundStoreRange(sk, depStore) READONLY idBarcode, id SHOWIF showIDs(), name
+    //PROPERTIES statusRange(ds, sk, d)
+    FILTERS isParent(g, sk) OR sk IS Sku AND NOT g 
+            
+    FILTERGROUP cRange FILTER 'В ассортименте' countRange(sk, ds, d) 'F9' DEFAULT
+    
+    OBJECTS rn = Range
+    PROPERTIES READONLY name(rn)//, nameLevel(rn, sk, d), overDate(rn, st, d)
+    PROPERTIES (rn) NEWSESSION EDIT
+    //FILTERS countRange (rn, sk, ds, d)
+;
+
+DESIGN storeRange {
+    NEW filters{
+        horizontal = TRUE;
+        MOVE BOX(d);
+    }
+    NEW tabPane{
+        fill = 1;
+        tabbed = TRUE;
+        NEW pane {
+            fill = 1;
+            horizontal = TRUE;
+            caption = 'Назначение ассортимента';
+            MOVE BOX(TREE skuTree) {
+                caption = 'Группы товаров';
+            }
+            NEW setPane {
+                fill = 2;               
+                NEW storePane {
+                    fill = 1;
+                    caption = 'По магазинам';
+                    MOVE PROPERTY (nameFilterStoreType());          
+                    REMOVE BOX(st);
+
+                    NEW storePane2 {    
+                        fill = 1;
+                        MOVE BOX(sr) {
+                            fill = 2;
+                            GRID(sr) {
+                                headerHeight = 60;
+                            }
+                        }
+                        MOVE BOX(ss);
+                    }    
+                }
+            }
+        }
+        NEW store {
+            fill = 1;
+            caption = 'Ассортимент по магазинам';
+            MOVE BOX(ds);
+            NEW skus {
+                fill = 1;
+                horizontal = TRUE;
+                MOVE BOX(TREE treeGroup) {
+                    caption = 'Группы товаров';
+                    width = 0;
+                }
+                NEW storeRightPane {
+                    fill = 2;
+                    MOVE BOX(sk){fill = 2;};
+                    MOVE BOX(rn){fill = 1;};
+                }
+            }
+        }        
+    }
+
+    MOVE TOOLBARBOX;
+}
+@extendFormFilterSkuGroupAccess(storeRange, sg);
+
+NAVIGATOR {
+    retailRangeNavigator {
+        NEW storeRange;
+    }
+}
+
+DESIGN rangeRev {
+    NEW rev {
+        fill = 1;
+        NEW top {            
+            horizontal = TRUE;
+            fill = 1;
+            NEW top1 {
+                MOVE BOX(v);
+                NEW top11 {
+                    MOVE PANEL(s);
+                    NEW supplier {
+                        caption = 'Поставщик';
+                        MOVE PROPERTY(nameFilterSupplier());
+                    }
+                    MOVE BOX(d);            
+                } 
+                NEW top12 {
+                    MOVE BOX(pt);
+                    MOVE BOX(dates) {        
+                        caption = 'Период реализации';
+                        horizontal = TRUE;
+                    }                
+                }        
+            }   
+            NEW top2 {
+                horizontal = TRUE;
+                fill = 1;
+  
+                MOVE BOX(store) {
+                    caption = 'Магазин остатки/продажи';
+                    fill = 5;
+                    PROPERTY (name(store)) {charWidth = 10;}
+                    PROPERTY (nameStoreType(store)) {charWidth = 10;}
+                    REMOVE TOOLBARBOX(store);
+                }
+            }
+
+        }
+        NEW header {
+            //tabbed = TRUE;
+            fill = 2.5;
+            NEW details {
+                fill = 3;
+                caption = 'Товары';
+                MOVE BOX(s) {
+                    fill = 2;
+                    PROPERTY(priceA(pt, s, d, v)) {
+                        caption = 'Цена закупки';
+                    }  
+
+                    PROPERTY(currentBalance(s,d)) { background = #F4FFBD; }  
+                    PROPERTY(quantitySold(s,d,dFrom,dTo)) { background = #CCFFCC; }  
+                    PROPERTY(sumSold(s,d,dFrom,dTo)) { background = #CCFFCC; }  
+                    
+                    PROPERTY(currentBalanceDepartments(s)) { background = #F4FFBD; }  
+                    PROPERTY(quantitySoldDepartments(s,dFrom,dTo)) { background = #CCFFCC; }  
+                    PROPERTY(sumSoldDepartments(s,dFrom,dTo)) { background = #CCFFCC; }          
+                }                               
+            }            
+        }
+    }
+    MOVE TOOLBARBOX;
+}
+
+@defineOption(allowDoubleDates, 'Разрешить несколько версий ассортиментной матрицы с одинаковой датой', range);
+
+CONSTRAINT SETCHANGED(date(RangeRev r)) AND [GROUP SUM 1 BY date(RangeRev rr), range(rr)](date(r), range(r)) > 1
+    AND NOT allowDoubleDates()
+    MESSAGE 'Запрещено несколько версий ассортиментной матрицы с одинаковой датой';
+
+// Матрицы на текущую дату
+
+TABLE storeSkuRange(Store, Sku, Range);
+in = DATA BOOLEAN (Store, Sku, Range);
+
+recalculateRangeCurrentDate () {
+    NEWSESSION {
+        in(Store st, Sku s, Range r) <- in(s, r, st, currentDate());
+        APPLY;
+    }
+}
+
+countRange 'В ассортименте' (Sku s, Store st) = GROUP SUM 1 IF in(st, s, Range r);
+countRange 'В ассортименте' (Sku s, DepartmentStore st) = countRange(s, store(st));
+
+ranges 'Ассортиментные матрицы' (Sku s, Store st) = 
+    GROUP CONCAT name(Range r) IF in(st, s, r) ,', ' ORDER r CHARWIDTH 30;
+
+ranges 'Ассортиментные матрицы' (Sku s, DepartmentStore st) = ranges(s, store(st)) CHARWIDTH 30; 

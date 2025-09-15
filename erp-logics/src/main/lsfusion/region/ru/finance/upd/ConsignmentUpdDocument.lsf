@@ -1,0 +1,637 @@
+MODULE ConsignmentUpdDocument;
+
+REQUIRE Invoice, ConsignmentRu, UpdDocument, EmployeeRu, LegalEntityEDIRu, BankRu;
+
+NAMESPACE Upd;
+
+defaultNumeratorInvoiceUpd = DATA Numerator ();
+nameDefaultNumeratorInvoiceUpd 'Счета-фактуры' = name(defaultNumeratorInvoiceUpd()) IN defaultNumerator;
+
+EXTEND FORM defaultNumerators
+    PROPERTIES() nameDefaultNumeratorInvoiceUpd
+;
+
+loadDefaultNumerators() + { 
+    NEW n = Numerator {
+        name(n) <- 'Счет-фактуры';
+        series(n) <- '';
+        minValue(n) <- 1L;
+        maxValue(n) <- 9999999999L;
+        stringLength(n) <- 10;
+
+        defaultNumeratorInvoiceUpd() <- n;
+    }
+}
+
+invoiceNumerator(UpdDocument o) <- defaultNumeratorInvoiceUpd() WHEN SET(o IS UpdDocument); //возможно нужно будет сделать параметризацию нумератора для организации
+
+generateInvoiceNumber 'Сгенерировать номер' (UpdDocument o)  { 
+    numberInvoice(o) <- curStringValue(invoiceNumerator(o));
+    incrementValueSession(invoiceNumerator(o));
+}
+    
+WHEN SETCHANGED(invoiceNumerator(UpdDocument o)) AND
+     NOT CHANGED(numberInvoice(o)) 
+     DO generateInvoiceNumber(o);
+
+invoice = DATA Invoice(UpdDocument);
+invoiceDetail = DATA InvoiceDetail(UpdDocumentDetail);
+updDocument = 
+    GROUP LAST UpdDocument ei
+        IF ei IS UpdDocument AND NOT correctionNumber(ei)
+        ORDER dateInvoice(ei), ei 
+        BY invoice(ei);
+
+updDocumentDetail = GROUP LAST UpdDocumentDetail detail AS UpdDocumentDetail IF detail IS UpdDocumentDetail 
+                ORDER dateInvoice(updDocument(detail)), detail BY invoiceDetail(detail);
+
+overShowEdit (UpdDocument upd) += (isOpened(invoice(upd)) OR NOT invoice(upd)) AND NOT correctionNumber(upd) AND NOT skipShowEdit(upd);
+overShowDelete (UpdDocument upd) += (isOpened(invoice(upd)) OR NOT invoice(upd)) AND NOT correctionNumber(upd) AND NOT skipShowDelete(upd);
+
+updStatus = ABSTRACT UpdDocumentStatus (Operation.Operation);
+
+overFill ABSTRACT LIST (UpdDocument, Consignment);
+overFill ABSTRACT LIST (UpdDocumentDetail, ConsignmentDetail);
+
+showMessage (UpdDocument) = DATA BOOLEAN (UpdDocument);
+
+overNameCustomerStock(Consignment c) += ISTRING[350] (CONCAT ', ', fullName(customer(c)), name(customerStock(c)));
+overNameCustomerStore(Consignment c) += ISTRING[350] (CONCAT ', ', fullName(customer(c)), (OVERRIDE nameStore(customerStock(c)), name(customerStock(c))));
+overStatusUpd(Consignment c) += 
+    IF status(updDocument(c)) == UpdDocumentStatus.SHCF OR status(updDocument(c)) == UpdDocumentStatus.SHCFDOP 
+    THEN StatusUpd.one
+    ELSE IF status(updDocument(c)) == UpdDocumentStatus.DOP THEN StatusUpd.two;
+
+fill(ConsignmentDetail d, UpdDocumentDetail ed) {
+    //updDocument(ed) <- ei;
+    invoiceDetail(ed) <- d;
+    number(ed) <- index(d);
+    idUOM(ed) <- OVERRIDE codeOKEI(UOM(sku(d))), idUOM(d);
+    nameUOM(ed) <- nameUOM(sku(d));
+    idSku(ed) <- barCode(d); 
+    nameSku(ed) <- nameSku(d);
+    quantity(ed) <- quantity(d);
+    price(ed) <- price(d);
+    sum(ed) <- sum(d);
+    idCountry(ed) <- sid(country(sku(d)));
+    nameCountry(ed) <- name(country(sku(d)));
+
+    VATStatus(ed)<- CASE 
+                   WHEN isNotVATPayer(supplier(updDocument(ed)))  THEN VATStatus.vatNot
+                   WHEN vat(d)==0.0  THEN VATStatus.vat0
+                   WHEN vat(d)==10.0  THEN VATStatus.vat10
+                   WHEN vat(d)==18.0  THEN VATStatus.vat18
+                   WHEN vat(d)==20.0  THEN VATStatus.vat20
+                   ;//todo: со временем надо остальные добавить
+                                     
+    invoiceSum(ed) <- sumConsignment(d);
+    VATSum(ed) <- sumVAT(d);
+    withoutDuty(ed) <- TRUE;
+    overFill(ed, d);
+}
+
+createDetails (Consignment c, UpdDocument upd) {
+    FOR consignment(ConsignmentDetail d) == c NEW ed = UpdDocumentDetail  DO {
+        updDocument(ed) <- upd;
+        fill(d, ed);
+    }
+}
+
+overFillHeader ABSTRACT (Consignment, UpdDocument);
+
+fillHeader(Consignment invoice, UpdDocument ei) {
+    invoice(ei) <- invoice;
+    idConsignor(ei) <- idEdi(supplier(invoice));
+    idConsignee(ei) <- idEdi(customer(invoice));
+    
+    operatorEdi(ei) <- supplier(invoice);
+    nameOperatorConsignor(ei) <- fullName(operatorEdi(supplier(invoice)));
+    innOperatorConsignor(ei) <- STRING[10](inn(operatorEdi(supplier(invoice))));
+    codeOperatorConsignor(ei) <- codeOperatorEdi(supplier(invoice));
+    
+    type(ei) <- UpdDocumentType.SALE;
+    status(ei) <- updStatus(Invoice.operation(invoice));
+    
+    businessNameDocument(ei) <- 'Документ об отгрузке товаров (выполнении работ), передаче имущественных прав (документ об оказании услуг)' 
+                                    IF status(ei)=UpdDocumentStatus.DOP OR status(ei)=UpdDocumentStatus.SHCFDOP;
+                                    
+    supplierNameDocument(ei) <- 'Счет-фактура и документ об отгрузке товаров (выполнении работ), передаче имущественных прав (документ об оказании услуг)'
+                                    WHERE status(ei)=UpdDocumentStatus.SHCFDOP;
+                                    
+    supplierNameDocument(ei) <- 'Документ об отгрузке товаров (выполнении работ), передаче имущественных прав (документ об оказании услуг)'
+                                    WHERE status(ei)=UpdDocumentStatus.DOP;                                         
+    
+    dateSupplier(ei) <- currentDate();
+    timeSupplier(ei) <- currentTime();
+    nameOriginatorSupplier(ei) <- fullNameSupplier(invoice);
+    
+    showMessage(ei) <- TRUE;
+    
+    //invoiceNumerator(ei) <- defaultNumeratorConsignmentUpd(); //возможно нужно будет сделать параметризацию нумератора для организации
+    dateInvoice(ei) <- date(invoice);
+    nameCurrency(ei) <- name(currency(invoice));
+    codeCurrency(ei) <- sid(currency(invoice));
+    
+    supplier(ei) <- supplier(invoice);
+    numberAccountSupplier(ei) <-  STRING[20](numberAccount(supplier(invoice)));            
+    nameBankSupplier(ei) <- nameBank(account(supplier(invoice)));
+    MFOBankSupplier(ei) <- STRING[9](MFOBank(account(supplier(invoice))));
+    corrAccountBankSupplier(ei) <- corrAccount(bank(account(supplier(invoice))));
+    
+    nameSupplier(ei) <- fullNameSupplier(invoice);
+    innSupplier(ei) <- inn(supplier(invoice));
+    kppSupplier(ei) <- kpp(supplier(invoice), date(invoice));
+    regionCodeSupplier(ei) <- STRING[2](id(region(supplierStock(invoice))));
+    
+    countryCodeAddressSupplier(ei) <- sid(country(supplier(invoice)));
+    countryNameAddressSupplier(ei) <- name(country(supplier(invoice)));
+    addressSupplier(ei) <- address(supplier(invoice), date(invoice));
+    
+//    isConsignerSupplier(ei) <- TRUE IF invoice IS Consignment;
+    nameConsignorCompany(ei) <- nameSupplierStock(invoice);
+    innConsignorCompany(ei) <- inn(supplier(invoice));
+    countryCodeAddressConsignorCompany(ei) <- sid(country(supplier(invoice)));
+    countryNameAddressConsignorCompany(ei) <- name(country(supplier(invoice)));
+    addressConsignorCompany(ei) <- address(supplierStock(invoice));
+    
+    nameReceiverCompany(ei) <- nameCustomerStock(invoice) WHERE NOT typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    innReceiverCompany(ei) <- inn(customer(invoice)) WHERE NOT typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    innReceiverCompanyIE(ei) <- inn(customer(invoice)) WHERE typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    receiverCompanyIELastName(ei) <- getWord(name(customer(invoice)), ' ', 1) WHERE typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    receiverCompanyIEFirstName(ei) <- getWord(name(customer(invoice)), ' ', 2) WHERE typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    receiverCompanyIEMiddleName(ei) <- getWord(name(customer(invoice)), ' ', 3) WHERE typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    
+    countryCodeAddressReceiverCompany(ei) <- sid(country(customer(invoice)));
+    countryNameAddressReceiverCompany(ei) <- name(country(customer(invoice)));
+    addressReceiverCompany(ei) <- address(customerStock(invoice));
+    
+    customer(ei) <- customer(invoice);
+    nameCustomer(ei) <- fullName(customer(invoice));
+    innCustomer(ei) <- inn(customer(invoice)) WHERE NOT typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    kppCustomer(ei) <- kpp(customer(invoice), date(invoice)) WHERE NOT typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    innCustomerIE(ei) <- inn(customer(invoice)) WHERE typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    customerIELastName(ei) <- getWord(name(customer(invoice)), ' ', 1) WHERE typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    customerIEFirstName(ei) <- getWord(name(customer(invoice)), ' ', 2) WHERE typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    customerIEMiddleName(ei) <- getWord(name(customer(invoice)), ' ', 3) WHERE typeCompany(customer(invoice))=TypeCompany.individualEntrepreneur;
+    
+    regionCodeCustomer(ei) <- STRING[2](id(region(customerStock(invoice))));
+    
+    countryCodeAddressCustomer(ei) <- sid(country(customer(invoice)));
+    countryNameAddressCustomer(ei) <- name(country(customer(invoice)));
+    addressCustomer(ei) <- address(customer(invoice), date(invoice));
+    
+    description(ei) <- 'Товары переданы, результаты работ сдал, услуги оказаны в полном объеме' IF invoice IS Consignment;
+    descriptionContract(ei) <- 'Договор: (руб.)' IF invoice IS Consignment;
+    numberContract(ei) <- number(contract(invoice));
+    dateContract(ei) <- dateFrom(contract(invoice));
+
+    accountantSupplier(ei) <- shortName(booker(supplier(invoice)));
+    
+    supplierSignerCredentials(ei) <- Credential.c1 IF invoice IS Consignment; 
+    supplierSignerStatus(ei) <- CStatus.c1 IF invoice IS Consignment; 
+    supplierSignerCredentialsBase(ei) <- 'Должностные обязанности' IF invoice IS Consignment; //todo: переделать на проверку
+    
+    supplierSignerInn(ei) <- inn(supplier(invoice));
+    supplierSignerPosition(ei) <- name(position(managerSupplier(invoice)));
+    
+    supplierSignerAgentLastName(ei) <- lastName(managerSupplier(invoice));
+    supplierSignerAgentFirstName(ei) <- firstName(managerSupplier(invoice));
+    supplierSignerAgentMiddleName(ei) <- middleName(managerSupplier(invoice));
+    
+    sum(ei) <- [GROUP SUM sum(ConsignmentDetail d) BY consignment(d)](invoice);
+    invoiceSum(ei) <- [GROUP SUM sumConsignment(ConsignmentDetail d) BY consignment(d)](invoice);
+    quantityDetail(ei) <- [GROUP SUM quantity(ConsignmentDetail d) BY consignment(d)](invoice);
+    VATSum(ei) <- [GROUP SUM sumVAT(ConsignmentDetail d) BY consignment(d)](invoice); 
+    overFillHeader(invoice, ei);    
+}
+
+fill(Consignment invoice, UpdDocument ei) {
+    fillHeader(invoice, ei);    
+    overFill(ei, invoice);
+    
+    createDetails(invoice, ei);
+}
+     
+createUpd 'Создать УПД' (Consignment invoice)  {
+    IF NOT updDocument(invoice) THEN NEWSESSION {
+        NEW ei = UpdDocument {
+            fill(invoice, ei);
+        }
+        APPLY;
+        IF NOT canceled() THEN {
+            MESSAGE 'УПД создан';    
+        }
+    }
+}
+
+recreateUpdDocument (Consignment invoice) {
+    DELETE UpdDocumentDetail d WHERE updDocument(d)=updDocument(invoice);
+    DELETE UpdDocumentInfoDetail d WHERE updDocument(d)=updDocument(invoice);
+    fill(invoice, updDocument(invoice));
+}
+
+recreateUpd 'Перезаполнить УПД' (Consignment invoice) {
+    IF updDocument(invoice) THEN {
+        IF isTransferred(updDocument(invoice)) THEN {
+            MESSAGE 'Документ УПД не может быть пересоздан, т.к. уже отправлен' NOWAIT;
+        } ELSE {
+            recreateUpdDocument(invoice);
+            APPLY;
+            IF NOT canceled() THEN {
+                MESSAGE 'УПД перезаполнен';    
+            }                
+        }
+    } ELSE {
+        createUpd(invoice);
+    }
+}
+
+captionCreateUpd (Consignment invoice) = 
+    IF countIncl() 
+        THEN 'Создать УПД (отм.)'
+        ELSE IF updDocument(invoice) 
+            THEN 'Перезаполнить УПД' ELSE 'Создать УПД';
+
+show 'Просмотреть' (UpdDocument d)  { 
+    NEWSESSION {
+        SHOW updDocument OBJECTS u = d DOCKED READONLY;
+    }
+}
+
+overNumberAttrUpd (Consignment c) += numberInvoice(updDocument(c));
+overDateAttrUpd (Consignment c) += dateInvoice(updDocument(c));
+
+overNumberCorrectionUpd  (Consignment c) += numberCorrection(updDocument(c)) IF NOT numberCorrection(updDocument(c))=0.0;
+overDateCorrectionUpd (Consignment c) += correctionDate(updDocument(c));
+
+selectUpdDocument(Consignment c) = select(updDocument(c));
+
+printConsignmentUpd 'УПД'(UpdDocument u) {
+    doubleSided()<- NULL;
+    IF NOT countSelectUpd() THEN {
+        select(UpdDocument updDocument) <- TRUE IF updDocument==u;
+    }       
+    
+    incl(Consignment c) <- selectUpdDocument(c); 
+    
+    PRINT consignmentUpd;
+    incl(invoice(u)) <- NULL; 
+    select(UpdDocument updDocument) <- NULL; 
+} IMAGE 'print.png';
+
+printConsignmentUpdBreake 'УПД (двухсторонний)' (UpdDocument u) {
+    doubleSided()<- TRUE ;
+    IF NOT countSelectUpd() THEN {
+        select(UpdDocument updDocument) <- TRUE IF updDocument==u;
+    }       
+    
+    incl(Consignment c) <- selectUpdDocument(c); 
+    
+    PRINT consignmentUpd;
+    incl(invoice(u)) <- NULL; 
+    select(UpdDocument updDocument) <- NULL; 
+    doubleSided()<- NULL;
+} IMAGE 'print.png';
+
+printConsignmentUpdBreakeAuto 'УПД (без предпросмотра)' (UpdDocument u) {
+    doubleSided()<- TRUE ;
+    IF NOT countSelectUpd() THEN {
+        select(UpdDocument updDocument) <- TRUE IF updDocument==u;
+    }       
+    
+    incl(Consignment c) <- selectUpdDocument(c); 
+    
+    PRINT consignmentUpd NOPREVIEW;
+    incl(invoice(u)) <- NULL; 
+    select(UpdDocument updDocument) <- NULL; 
+    doubleSided()<- NULL;
+} IMAGE 'print.png';
+
+editAttributesUpd 'Заполнить атрибуты УПД' (UpdDocument u) {
+    editAttributesUpd(invoice(u));
+} IMAGE 'edit.png';
+
+//EXTEND FORM updDocuments
+//    PROPERTIES (u) editAttributesUpd, printConsignmentUpd, printConsignmentUpdBreake, printConsignmentUpdBreakeAuto
+//;
+//
+//DESIGN updDocuments {
+//    documentDetail {
+//        NEW printContainer {
+//            caption = 'Печать';
+//            NEW consignmentUPD{
+//                align = START;
+//                horizontal = TRUE;
+//                
+//                NEW contUPD {
+//                    alignment = STRETCH;
+//                    horizontal = TRUE;
+//                    caption = 'УПД';
+//                    MOVE PROPERTY(editAttributesUpd(u)) {
+//                        alignment = STRETCH;
+//                    }
+//                }
+//                
+//                NEW upd {
+//                    alignment = STRETCH;
+//                    lines = 3;
+//                    caption = 'Отчеты';
+//                    MOVE PROPERTY(printConsignmentUpd(u)) { alignment = STRETCH; }
+//                    MOVE PROPERTY(printConsignmentUpdBreake(u)) { alignment = STRETCH; }
+//                    MOVE PROPERTY(printConsignmentUpdBreakeAuto(u)) { alignment = STRETCH; }
+//                }
+//            }        
+//        }        
+//    }
+//    PROPERTY(nameCustomer(u)) {
+//        charWidth = 40;
+//    }
+//}
+
+DESIGN options{
+    updScroll {
+        MOVE PROPERTY (numberCopiesConsignment());
+    }
+}
+
+//создание иУПД
+id 'Код' = DATA STRING (UpdDocument, INTEGER);
+caption 'Атрибут' = DATA STRING (UpdDocument, INTEGER);
+oldValue 'Старое значение' = DATA STRING (UpdDocument, INTEGER);
+newValue 'Новое значение' = DATA STRING (UpdDocument, INTEGER);
+
+countChanges = GROUP SUM 1 IF id(UpdDocument updDoc, INTEGER i) BY updDoc;
+
+META checkDiferrenceProp (prop, idS, captionS)
+    check###prop (UpdDocument upd) {
+        IF (prop(upd) OR prop(correctedUpdDocument(upd))) AND NOT prop(upd)=prop(correctedUpdDocument(upd)) THEN {
+            FOR INTEGER i = OVERRIDE [GROUP SUM 1 IF id(UpdDocument d, INTEGER int) BY d](upd), 0 DO {
+                id(upd, i) <- idS;
+                caption(upd, i) <- captionS;
+                oldValue(upd, i) <- prop(correctedUpdDocument(upd));
+                newValue(upd, i) <- prop(upd);
+            }
+        }    
+    }
+END
+
+@checkDiferrenceProp(innSupplier, 'innSupplier', 'ИНН поставщика');
+@checkDiferrenceProp(kppSupplier, 'kppSupplier', 'КПП поставщика');
+@checkDiferrenceProp(okpoSupplier, 'okpoSupplier', 'ОКПО продавца');
+@checkDiferrenceProp(nameOriginatorSupplier, 'nameOriginatorSupplier', 'Составитель');
+@checkDiferrenceProp(regionCodeSupplier, 'regionCodeSupplier', 'Код региона продавца');
+@checkDiferrenceProp(countryCodeAddressSupplier, 'countryCodeAddressSupplier', 'Код страны продавца');
+@checkDiferrenceProp(addressSupplier, 'addressSupplier', 'Адрес продавца');
+@checkDiferrenceProp(codeAddressSupplier, 'codeAddressSupplier', 'Код адреса продавца');
+
+@checkDiferrenceProp(numberAccountSupplier, 'numberAccountSupplier', 'Номер банковского счета (поставщик)');
+@checkDiferrenceProp(nameBankSupplier, 'nameBankSupplier', 'Наименование банка (поставщик)');
+@checkDiferrenceProp(MFOBankSupplier, 'MFOBankSupplier', 'БИК (поставщик)');
+@checkDiferrenceProp(corrAccountBankSupplier, 'MFOBankSupplier', 'Корр.счет банка (поставщик)');
+@checkDiferrenceProp(innCustomer, 'innCustomer', 'ИНН покупателя');
+@checkDiferrenceProp(kppCustomer, 'kppCustomer', 'КПП покупателя');
+@checkDiferrenceProp(okpoCustomer, 'okpoCustomer', 'ОКПО покупателя');
+@checkDiferrenceProp(regionCodeCustomer, 'regionCodeCustomer', 'Код региона покупателя');
+@checkDiferrenceProp(countryCodeAddressCustomer, 'countryCodeAddressCustomer', 'Код страны покупателя');
+@checkDiferrenceProp(codeBusinessEvent, 'codeBusinessEvent', 'Идентификатор факта хоз.жизни');
+@checkDiferrenceProp(descriptionBusinessEvent, 'descriptionBusinessEvent', 'Описание факта хоз.жизни');
+@checkDiferrenceProp(descriptionContract, 'descriptionContract', 'Основание передачи');
+@checkDiferrenceProp(numberContract, 'numberContract', 'Номер документа основания');
+checkDateContract (UpdDocument upd) {
+    IF (dateContract(upd) OR dateContract(correctedUpdDocument(upd))) AND NOT dateContract(upd)=dateContract(correctedUpdDocument(upd)) THEN {
+        FOR INTEGER i = OVERRIDE [GROUP SUM 1 IF id(UpdDocument d, INTEGER int) BY d](upd), 0 DO {
+            id(upd, i) <- 'dateContract';
+            caption(upd, i) <- 'Дата документа основания';
+            oldValue(upd, i) <- STRING(toDateDDMMYYYY(dateContract(correctedUpdDocument(upd))));
+            newValue(upd, i) <- STRING(toDateDDMMYYYY(dateContract(upd)));
+        }
+    }    
+}
+
+@checkDiferrenceProp(nameSupplierSignerCredentials, 'supplierSignerCredentials', 'Область полномочий подписанта');
+@checkDiferrenceProp(nameSupplierSignerStatus, 'supplierSignerStatus', 'Статус подписанта');
+@checkDiferrenceProp(supplierSignerCredentialsBase, 'supplierSignerCredentialsBase', 'Основание полномочий подписанта');
+@checkDiferrenceProp(supplierSignerLastName, 'supplierSignerLastName', 'Фамилия подписанта');
+@checkDiferrenceProp(supplierSignerFirstName, 'supplierSignerFirstName', 'Имя подписанта');
+@checkDiferrenceProp(supplierSignerMiddleName, 'supplierSignerMiddleName', 'Отчество подписанта');
+@checkDiferrenceProp(supplierSignerInn, 'supplierSignerInn', 'ИНН организации подписанта');
+@checkDiferrenceProp(supplierSignerPosition, 'supplierSignerPosition', 'Должность подписанта');
+@checkDiferrenceProp(supplierSignerAgentLastName, 'supplierSignerAgentLastName', 'Фамилия представителя подписанта');
+@checkDiferrenceProp(supplierSignerAgentFirstName, 'supplierSignerAgentFirstName', 'Имя представителя подписанта');
+@checkDiferrenceProp(supplierSignerAgentMiddleName, 'supplierSignerAgentMiddleName', 'Отчество представителя подписанта');
+checkIsConsignerSupplier (UpdDocument upd) {
+    IF (isConsignerSupplier(upd) OR isConsignerSupplier(correctedUpdDocument(upd))) AND NOT isConsignerSupplier(upd)=isConsignerSupplier(correctedUpdDocument(upd)) THEN {
+        FOR INTEGER i = OVERRIDE [GROUP SUM 1 IF id(UpdDocument d, INTEGER int) BY d](upd), 0 DO {
+            id(upd, i) <- 'isConsignerSupplier';
+            caption(upd, i) <- 'Продавец является отправителем';
+            oldValue(upd, i) <-  IF isConsignerSupplier(correctedUpdDocument(upd)) THEN 'Да' ELSE 'Нет';
+            newValue(upd, i) <-  IF isConsignerSupplier(upd) THEN 'Да' ELSE 'Нет';
+        }
+    }    
+}
+@checkDiferrenceProp(positionAgentSupplier, 'positionAgentSupplier', 'Должность (работник продавца)');
+@checkDiferrenceProp(lastNameAgentSupplier, 'lastNameAgentSupplier', 'Фамилия (работник продавца)');
+@checkDiferrenceProp(firstNameAgentSupplier, 'firstNameAgentSupplier', 'Имя (работник продавца)');
+@checkDiferrenceProp(middleNameAgentSupplier, 'middleNameAgentSupplier', 'Отчество (работник продавца)');
+@checkDiferrenceProp(positionAgentExecuter, 'positionAgentExecuter', 'Должность (представитель передающей орг.)');
+@checkDiferrenceProp(nameCompanyAgentExecuter, 'nameCompanyAgentExecuter', 'Наименование организации (представитель передающей орг.)');
+@checkDiferrenceProp(lastNameAgentExecuter, 'lastNameAgentExecuter', 'Фамилия (представитель передающей орг.)');
+@checkDiferrenceProp(firstNameAgentExecuter, 'firstNameAgentExecuter', 'Имя (представитель передающей орг.)');
+@checkDiferrenceProp(middleNameAgentExecuter, 'middleNameAgentExecuter', 'Отчество (представитель передающей орг.)');
+@checkDiferrenceProp(positionExecuter, 'positionExecuter', 'Должность (предающее ФЛ)');
+@checkDiferrenceProp(lastNameExecuter, 'lastNameExecuter', 'Фамилия (предающее ФЛ)');
+@checkDiferrenceProp(firstNameExecuter, 'firstNameExecuter', 'Имя (предающее ФЛ)');
+@checkDiferrenceProp(middleNameExecuter, 'middleNameExecuter', 'Отчество (предающее ФЛ)');
+@checkDiferrenceProp(nameReceiverCompany, 'nameReceiverCompany', 'Грузополучатель');
+@checkDiferrenceProp(innReceiverCompany, 'innReceiverCompany', 'ИНН грузополучателя');
+@checkDiferrenceProp(countryCodeAddressReceiverCompany, 'countryCodeAddressReceiverCompany', 'Код страны грузополучателя');
+@checkDiferrenceProp(addressReceiverCompany, 'addressReceiverCompany', 'Адрес грузополучателя');
+
+checkDiferrence (UpdDocument upd) {   
+    checkInnSupplier(upd);
+    checkKppSupplier(upd);
+    checkNameOriginatorSupplier(upd);
+    checkOkpoSupplier(upd);
+    checkRegionCodeSupplier(upd);
+    checkCountryCodeAddressSupplier(upd);
+    checkCodeAddressSupplier(upd);
+    checkNumberAccountSupplier(upd);
+    checkNameBankSupplier(upd);
+    checkMFOBankSupplier(upd);
+    checkCorrAccountBankSupplier(upd);
+    checkInnCustomer(upd);
+    checkKppCustomer(upd);
+    checkOkpoCustomer(upd);
+    checkRegionCodeCustomer(upd);
+    checkCountryCodeAddressCustomer(upd);
+    checkCodeBusinessEvent(upd);
+    checkDescriptionBusinessEvent(upd);
+    checkDescriptionContract(upd);
+    checkNumberContract(upd);
+    checkDateContract(upd);
+    checkNameSupplierSignerCredentials(upd);
+    checkNameSupplierSignerStatus(upd);
+    checkSupplierSignerCredentialsBase(upd);
+    checkSupplierSignerLastName(upd);
+    checkSupplierSignerFirstName(upd);
+    checkSupplierSignerMiddleName(upd);
+    checkSupplierSignerInn(upd);
+    checkSupplierSignerPosition(upd);
+    checkSupplierSignerAgentLastName(upd);
+    checkSupplierSignerAgentFirstName(upd);
+    checkSupplierSignerAgentMiddleName(upd);
+    checkIsConsignerSupplier(upd);
+    checkPositionAgentSupplier(upd);
+    checkLastNameAgentSupplier(upd);
+    checkFirstNameAgentSupplier(upd);
+    checkMiddleNameAgentSupplier(upd);
+    checkPositionAgentExecuter(upd);
+    checkNameCompanyAgentExecuter(upd);
+    checkLastNameAgentExecuter(upd);
+    checkFirstNameAgentExecuter(upd);
+    checkMiddleNameAgentExecuter(upd);
+    checkPositionExecuter(upd);
+    checkLastNameExecuter(upd);
+    checkFirstNameExecuter(upd);
+    checkMiddleNameExecuter(upd);
+    checkNameReceiverCompany(upd);
+    checkInnReceiverCompany(upd);
+    checkCountryCodeAddressReceiverCompany(upd);
+    checkAddressReceiverCompany(upd);
+}
+
+id 'Код' = DATA STRING (UpdDocumentDetail, INTEGER);
+caption 'Атрибут' = DATA STRING (UpdDocumentDetail, INTEGER);
+oldValue 'Старое значение' = DATA STRING (UpdDocumentDetail, INTEGER);
+newValue 'Новое значение' = DATA STRING (UpdDocumentDetail, INTEGER);
+
+correctedUpdDocumentDetail = GROUP LAST UpdDocumentDetail detail ORDER detail
+        WHERE updDocument(detail)=correctedUpdDocument(updDocument(UpdDocumentDetail detail1)) AND invoiceDetail(detail)=invoiceDetail(detail1) BY detail1;
+        
+countDetailChanges = GROUP SUM 1 IF id(UpdDocumentDetail updDetail, INTEGER i) BY updDocument(updDetail);     
+
+META checkDiferrenceDetailProp (prop, idS, captionS)
+    check###prop (UpdDocumentDetail detail) {
+        IF (prop(detail) OR prop(correctedUpdDocumentDetail(detail))) AND NOT prop(detail)=prop(correctedUpdDocumentDetail(detail)) THEN {
+            FOR INTEGER i = OVERRIDE [GROUP SUM 1 IF id(UpdDocumentDetail d, INTEGER int) BY d](detail), 0 DO {
+                id(detail, i) <- idS;
+                caption(detail, i) <- captionS;
+                oldValue(detail, i) <- prop(correctedUpdDocumentDetail(detail));
+                newValue(detail, i) <- prop(detail);
+            }
+        }    
+    }
+END
+
+@checkDiferrenceDetailProp (idSku, 'idSku', 'Код товара');
+@checkDiferrenceDetailProp (nameSku, 'nameSku', 'Наименование товара');
+@checkDiferrenceDetailProp (idUOM, 'idUOM', 'ОКЕИ');
+@checkDiferrenceDetailProp (nameUOM, 'nameUOM', 'ЕИ');
+@checkDiferrenceDetailProp (idCountry, 'idCountry', 'Код страны');
+@checkDiferrenceDetailProp (nameCountry, 'nameCountry', 'Страна');
+@checkDiferrenceDetailProp (numberDeclaration, 'numberDeclaration', 'Декларация');
+checkDiferrenceDetails (UpdDocument upd) {
+    FOR updDocument(UpdDocumentDetail detail)=upd DO {
+        checkIdSku(detail);
+        checkNameSku(detail);
+        checkIdUOM(detail);
+        checkNameUOM(detail);
+        checkIdCountry(detail);
+        checkNameCountry(detail);
+        checkNumberDeclaration(detail);
+    }
+}
+
+EXTEND FORM updDocument
+    OBJECTS i = INTEGER
+    PROPERTIES (u, i) READONLY SHOWIF countChanges(u) id, caption, oldValue, newValue
+    FILTERS id(u, i) OR caption(u, i) OR oldValue(u, i) OR newValue(u, i)
+    
+    OBJECTS cd = (id = INTEGER, di = UpdDocumentDetail)
+    PROPERTIES READONLY SHOWIF countDetailChanges(u) number(di)
+    PROPERTIES (di, id) READONLY SHOWIF countDetailChanges(u) id, caption, oldValue, newValue
+    FILTERS id(di, id) OR caption(di, id) OR oldValue(di, id) OR newValue(di, id), updDocument(di)=u
+;
+
+DESIGN updDocument {
+    titlesContainer {
+        NEW corrections {
+            caption = 'Изменения';
+            tabbed = TRUE;
+            MOVE BOX(i) {
+                caption = 'Шапка';
+            }
+            MOVE BOX(cd) {
+                caption = 'Строки';
+            }
+        }
+    }
+}
+
+createCorrection 'Создать иУПД' (UpdDocument upd) {
+    IF countUpdDocument(upd) = countInvoiceDetail(invoice(upd)) 
+        AND invoiceSum(upd) = invoiceSumInvoiceDetail(invoice(upd)) 
+        AND sum(upd) = sumInvoiceDetail(invoice(upd))
+        AND VATSum(upd) = VATSumInvoiceDetail(invoice(upd)) 
+        AND supplier(upd) = supplier(invoice(upd)) AND customer(upd) = customer(invoice(upd)) THEN {
+            LOCAL changed = BOOLEAN (UpdDocumentDetail);
+            changed (UpdDocumentDetail d) <- TRUE WHERE updDocument(d)=upd AND (NOT price(d)=price(invoiceDetail(d)) OR NOT sum(d)=sum(invoiceDetail(d)) OR NOT quantity(d)=quantity(invoiceDetail(d)));
+            changed (UpdDocumentDetail d) <- TRUE WHERE updDocument(d)=upd AND NOT VATSum(d)=VATSum(invoiceDetail(d));
+            changed (UpdDocumentDetail d) <- TRUE WHERE updDocument(d)=upd AND NOT invoiceSum(d)=invoiceSum(invoiceDetail(d));
+            IF NOT [GROUP SUM 1 IF changed(UpdDocumentDetail detail) BY updDocument(detail)](upd) THEN {
+                NEWSESSION {
+                    NEW iupd = UpdDocument {
+                        invoice(iupd) <- invoice(upd);
+                        numberInvoice(iupd) <- numberInvoice(upd);
+                        correctedUpdDocument(iupd) <- upd;
+                        correctionDateTime(iupd) <- currentDateTime();
+                        fill(invoice(upd), iupd);
+                        checkDiferrence(iupd);
+                        checkDiferrenceDetails(iupd);
+                        IF NOT countChanges(iupd) 
+                            AND NOT countDetailChanges(iupd) THEN {
+                                MESSAGE 'Изменения не обнаружены - создавать иУПД нет необходимости';
+                                CANCEL;
+                        } ELSE {
+                            SHOW updDocument OBJECTS u = iupd DOCKED NOCANCEL; 
+                        }
+                    }
+                }
+            }
+            ELSE {
+                changed (UpdDocumentDetail d) <- NULL;
+                MESSAGE 'Создать иУПД невозможно - в накладную внесены финансово значимые изменения.';    
+            }    
+        }
+        ELSE {
+            MESSAGE 'Создать иУПД невозможно - в накладную внесены финансово значимые изменения.';
+    }
+}
+
+EXTEND FORM updDocuments
+    PROPERTIES (u) createCorrection SHOWIF NOT correctionNumber(u)
+    
+    OBJECTS cu = UpdDocument 
+    PROPERTIES (cu) READONLY SHOWIF (correctedUpdDocument(cu) OR correctionNumber(cu)) updType, numberCorrection, numberInvoice, dateInvoice, dateTimeSupplier, dateTimeTransfer
+    FILTERS (isCorrection(cu, u) AND correctionNumber(u)) OR isUpCorrection(cu, u) OR correctedUpdDocument(u)=cu
+;
+
+DESIGN updDocuments {
+    documentDetail{
+        NEW correctionContainer AFTER actionContainer {
+            caption = 'иУПД';
+            NEW correctionActions {
+                caption = 'Действия';
+                MOVE PROPERTY(createCorrection(u));
+            }
+            NEW correctionDocuments {
+                fill = 1;
+                horizontal = TRUE;
+                caption = 'История УПД';
+                MOVE BOX(cu) {
+                    caption = '';
+                }
+            }
+        }
+    }
+}

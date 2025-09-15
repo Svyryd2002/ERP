@@ -1,0 +1,105 @@
+MODULE PurchaseInvoiceTextile;
+
+REQUIRE PurchaseInvoice, WarehouseTextile, BinPacketLedger, PurchaseShipmentTextile;
+
+NAMESPACE Purchase;
+
+packets 'Пакеты' (UserInvoice i) = packets(operation(i));
+
+CLASS ABSTRACT InvoicePacketDetail 'Строка накладной (пакеты, закупка)' : BinPacketLedger;
+TABLE invoicePacketDetail (InvoicePacketDetail);
+
+invoice = ABSTRACT Invoice (InvoicePacketDetail) MATERIALIZED INDEXED AGGR;
+
+operation (InvoicePacketDetail d) = operation(invoice(d));
+
+packet = ABSTRACT Packet (InvoicePacketDetail) MATERIALIZED INDEXED;
+bin = ABSTRACT Bin (InvoicePacketDetail);
+
+index '{document.index.detail.class}' (d) = ABSTRACT INTEGER (InvoicePacketDetail) IN base MATERIALIZED;
+
+CLASS UserInvoicePacketDetail 'Строка накладной (польз.) (пакеты, закупка)' : InvoicePacketDetail;
+TABLE userInvoicePacketDetail (UserInvoicePacketDetail);
+
+userInvoice = DATA UserInvoice (UserInvoicePacketDetail) NONULL DELETE INDEXED;
+invoice(UserInvoicePacketDetail d) += userInvoice(d);
+
+number 'Номер'(UserInvoicePacketDetail d) = number(userInvoice(d));
+
+dateTime 'Дата/время' (UserInvoicePacketDetail d) = dateTime(userInvoice(d));
+ledgerDateTime 'Дата/время' (UserInvoicePacketDetail d) = OVERRIDE postedTime(userInvoice(d)), dateTime(d);
+
+isPosted 'Проведен'(UserInvoicePacketDetail d) = isPosted(userInvoice(d));
+operation (UserInvoicePacketDetail d) = operation(userInvoice(d));
+customerStock (UserInvoicePacketDetail d) = customerStock(userInvoice(d));
+supplierStock (UserInvoicePacketDetail d) = supplierStock(userInvoice(d));
+
+packet = DATA Packet (UserInvoicePacketDetail) INDEXED;
+bin = DATA Bin (UserInvoicePacketDetail);
+
+packet(UserInvoicePacketDetail d) += packet(d);
+bin(UserInvoicePacketDetail d) += bin(d);
+
+WHEN (SET(UserInvoicePacketDetail d IS UserInvoicePacketDetail) OR SETCHANGED(customerStock(d))) AND customerStock(d) IS Warehouse DO
+    bin(d) <- defaultBin(customerStock(d));
+
+@defineDocumentDetailIndex(userInvoice, UserInvoicePacketDetail);
+
+index(UserInvoicePacketDetail d) += index(d);
+
+// по BinPacketLedger
+dateTime [BinPacketLedger](UserInvoicePacketDetail ledger) += ledgerDateTime(ledger);
+packet [BinPacketLedger](UserInvoicePacketDetail ledger) += packet(ledger);
+bin [BinPacketLedger](UserInvoicePacketDetail ledger) += bin(ledger);
+isPosted [BinPacketLedger](UserInvoicePacketDetail ledger) += isPosted(ledger);
+numberDocument [BinPacketLedger](UserInvoicePacketDetail ledger) += number(ledger);
+seriesDocument [BinPacketLedger](UserInvoicePacketDetail ledger) += series(userInvoice(ledger));
+description [BinPacketLedger](UserInvoicePacketDetail ledger) += 'Поступление пакетов от поставщика № ' + seriesNumber(userInvoice(ledger)) + ', строка № ' + index(ledger);
+createdUser [BinPacketLedger](UserInvoicePacketDetail ledger) += createdUser(userInvoice(ledger));
+
+overShowPackets = ABSTRACT BOOLEAN (Invoice);
+showPackets (Invoice i) = OVERRIDE overShowPackets(i), i IS UserInvoice AND packets(i);
+
+EXTEND FORM userInvoice
+    OBJECTS ipd = UserInvoicePacketDetail
+    PROPERTIES (ipd) SHOWIF showPackets(i) READONLY index, idPacket, currentQuantityPacket, idBin
+    PROPERTIES (ipd) SHOWIF showPackets(i) DELETE GRID
+    FILTERS userInvoice(ipd) == i
+;
+
+DESIGN userInvoice {
+    specificationBox {
+        MOVE BOX(ipd) AFTER BOX(d) {
+            caption = 'Пакеты';
+            PROPERTY (idPacket(ipd)) { focusable = TRUE; }
+        }
+    }
+}
+
+EXTEND FORM invoices
+    OBJECTS ipd = InvoicePacketDetail
+    PROPERTIES (ipd) SHOWIF showPackets(i) READONLY index, idPacket, currentQuantityPacket, idBin
+    FILTERS invoice(ipd) == i
+;
+
+DESIGN invoices {
+    documentDetail {
+        MOVE BOX(ipd) AFTER BOX(d) {
+            caption = 'Пакеты';
+            PROPERTY (idPacket(ipd)) { focusable = TRUE; }
+        }
+    }
+}
+
+@defineConstraintEmptyPacketDetail(userInvoice);
+
+@defineConstraintDoublePacketDetail(userInvoice, 'Запрещено добавлять пакет в накладную (закупка) несколько раз');
+
+@defineConstraintBinPacketDetail(userInvoice, customerStock, 'покупателя');
+
+createUserInvoiceDetails 'Обновить спецификацию из пакетов' ABSTRACT (UserInvoice) TOOLBAR;
+showUpdateUserInvoiceDetails = ABSTRACT BOOLEAN (UserInvoice);
+
+EXTEND FORM userInvoice
+    PROPERTIES (i) SHOWIF showUpdateUserInvoiceDetails(i) createUserInvoiceDetails DRAW d TOOLBAR
+;

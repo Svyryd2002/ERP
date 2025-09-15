@@ -1,0 +1,120 @@
+MODULE YandexEdaDefault;
+
+REQUIRE YandexEdaOrder, PriceListPromotion;
+
+NAMESPACE YandexEda;
+
+yandexGroupType = DATA CustomGroupType () TABLE settings;
+nameYandexGroupType 'Классификатор ЯндексЕда'= name(yandexGroupType());
+useNameAsGeneral 'Использовать наименование как описание'= DATA BOOLEAN () TABLE settings;
+
+EXTEND FORM integrationData
+    PROPERTIES () nameYandexGroupType, useNameAsGeneral
+;
+DESIGN integrationData{
+    yandexEda{
+        MOVE PROPERTY (nameYandexGroupType()) FIRST;
+        MOVE PROPERTY (useNameAsGeneral()) AFTER PROPERTY (nameYandexGroupType());
+    }
+}
+
+categoryId (Item i) += WHEN i IS Item THEN id(customGroup[Stock.CustomGroupType,Item.Item](yandexGroupType(), i));
+yandexName (Item i) += IF quantum(i) THEN ISTRING(replace(replace(replace(replace(name(i), '1 КГ', ''),
+    '1 кг', ''), '1кг', ''), '1 Кг', '')) ELSE name(i);
+modiffersGroup (Item i) += IF i IS Item THEN '[]';
+
+general (Item i) += IF useNameAsGeneral() THEN STRING(yandexName(i));
+
+nutritionalValue (Item i) += STRING(CONCAT ', ',  'Белки на 100 гр. - ' + proteins(i),
+    'Жиры на 100 гр. - ' + fats(i), 'Углеводы на 100 гр. - ' + carbohydrates(i),
+    'Энергетическая ценность на 100 гр., ккал - ' + energy(i), IF containsGMO(i) THEN 'Содержит ГМО');
+composition(Item i) += STRING(Item.composition(i));
+packageInfo(Item i) += STRING(namePackType(i));
+vendorName(Item i ) += STRING(nameManufacturer(i));
+
+customCurrentPrice = ABSTRACT NUMERIC[16,4] (Item, DepartmentStore);
+
+quantum (Item i) += IF isCatchWeight(i) = TTRUE THEN (OVERRIDE passScalesQuantum(i), 1);
+currentPrice(Item i, DepartmentStore d) += customCurrentPrice(i, d);
+
+useCustomAvailable = ABSTRACT BOOLEAN ();
+customAvailable  = ABSTRACT CASE NUMERIC[16,5](Item, DepartmentStore);
+
+available(Item i, DepartmentStore d) += IF useCustomAvailable() THEN (OVERRIDE customAvailable(i, d), 0) ELSE
+        NUMERIC[16,5](OVERRIDE currentBalance(i, d), 0);
+
+inOnlineYandex(Item i, DepartmentStore d) +=
+    WHEN customGroup[Stock.CustomGroupType,Item.Item](yandexGroupType(), i) AND d IS DepartmentStore
+    THEN TRUE;
+onlineCategory(Group g) += WHEN g IS CustomGroup AND customGroupType(g) = yandexGroupType() THEN TRUE;
+
+EXTEND FORM nomenclature
+    PROPERTIES IN measure =  IF NOT netWeight(i) THEN 1000 EXTID 'value', = IF NOT netWeight(i) THEN 'GRM' EXTID 'unit'
+    FILTERS urlHttpAccess(i) AND hashImage(i) AND currentPrice(i, s);
+
+EXTEND FORM availability
+    FILTERS urlHttpAccess(i) AND hashImage(i) AND currentPrice(i, s);
+
+beforeExportData(YandexEdaAuth auth) +{
+    headersTo('Content-Type') <- 'application/vnd.eda.picker.nomenclature.v1+json';
+}
+//работа с заказами
+carrierOrder(YandexEdaAuth a) += carrier(id(a));
+
+afterCreateOrder(InternetOrder o) +{
+    IF NOT deliveryDate(o) THEN deliveryDate(o) <- currentDate();
+}
+
+idYandex 'ID ЯндексЕда' = DATA STRING[20] (DepartmentStore);
+yandexStore = GROUP MAX DepartmentStore d BY idYandex(d);
+stock (YandexEdaAuth client, STRING id) += IF client IS YandexEdaAuth THEN yandexStore(id);
+
+EXTEND FORM departmentStore
+    PROPERTIES (d) idYandex
+;
+
+DESIGN departmentStore{
+    headerExtraParams{
+        MOVE PROPERTY (idYandex(d));
+    }
+}
+
+useCustomOrderStatus() += TRUE;
+
+overPickedStatus = ABSTRACT STRING ();
+
+yandexEdaOrderStatusCustom (InternetOrder o) += CASE
+    WHEN status(o) = StatusInternetOrder.new THEN 'ACCEPTED_BY_RESTAURANT'
+    WHEN status(o) = StatusInternetOrder.isPicking THEN 'COOKING'
+    WHEN status(o) = StatusInternetOrder.picked THEN (OVERRIDE overPickedStatus(), 'COOKING')
+    WHEN status(o) = StatusInternetOrder.agreed THEN 'READY'
+    WHEN status(o) = StatusInternetOrder.delivery THEN 'TAKEN_BY_COURIER'
+    WHEN status(o) = StatusInternetOrder.delivered THEN 'DELIVERED'
+    WHEN status(o) = StatusInternetOrder.closed THEN 'CANCELLED'
+;
+onStarted() +{
+    IF NOT overName(StatusInternetOrder.agreed) = 'Готов к выдаче' THEN 
+        overName(StatusInternetOrder.agreed) <- 'Готов к выдаче';
+}
+
+
+EXTEND FORM internetOrders
+    PROPERTIES (o) pickingSumInternetOrderDetail
+    PROPERTIES (d) pickingSum BEFORE pickingQuantity(d)
+;
+EXTEND FORM internetOrder
+    PROPERTIES (o) pickingSumInternetOrderDetail
+    PROPERTIES (d) pickingSum BEFORE pickingQuantity(d)
+;
+DESIGN internetOrder{
+    REMOVE PROPERTY (idAggregator(o));
+    PROPERTY (paymentERIPSumInternetOrder(o)) {
+        caption = 'Сумма оплаты (online)';
+    }
+    PROPERTY (paymentCashSumInternetOrder(o)) {
+        showIf = paymentCashSumInternetOrder(o);
+    }
+    PROPERTY (paymentCardSumInternetOrder(o)) {
+        showIf = paymentCardSumInternetOrder(o);
+    }
+}

@@ -1,0 +1,247 @@
+MODULE ItemFashionTextile;
+
+REQUIRE ItemFashion, ItemDescription, CustomsGroupArticle, ItemTracking;
+
+NAMESPACE Item;
+
+
+// Переименование Артикул в Модель
+
+EXTEND FORM articles
+    PROPERTIES (i) READONLY idBarcode BEFORE caption(i), nameSort
+;
+
+DESIGN articles 'Модели' {
+    BOX(a) {caption = 'Модели';}
+    PROPERTY (id(a)){charWidth = 20; caption = 'Код модели';}
+
+    BOX {size = (1152, 768);}
+    articleItemBox {
+        NEW tabs {
+            fill = 1;
+            tabbed = TRUE;
+            MOVE BOX(i){
+                caption = 'Товары';
+                PROPERTY (composition(i)){charWidth = 30;}
+                PROPERTY (nameColor(i)){charWidth = 15;}
+                PROPERTY (nameSize(i)){charWidth = 15;}
+                PROPERTY (nameSort(i)){charWidth = 5;}
+            }
+        }
+    }
+}
+
+DESIGN article 'Модель' {
+    BOX(a) {caption = 'Модель';}
+    PROPERTY (id(a)){charWidth = 30; caption = 'Код модели';}
+    GROUP(itemArticle,a) {caption = 'Модель';}
+}
+
+NAVIGATOR {
+    articles 'Модели';
+}
+
+DESIGN items {
+    PROPERTY (idArticle(i)){caption = 'Модель';}
+}
+
+DESIGN item {
+    PROPERTY (idArticle(i)){caption = 'Модель';}
+    GROUP(itemArticle, i) {
+        caption = 'Модель';
+    }
+}
+
+DESIGN itemGroup {
+    GROUP(itemArticle,g) {caption = 'Модель';}
+}
+
+DESIGN confirmReplaceArticle 'Объединяемые модели'{
+    BOX(a){
+        caption = 'Основная модель';
+    }
+    BOX(a2){
+        caption = 'Удаляемая модель';
+    }
+}
+
+DESIGN batches {
+    PROPERTY (idArticle(bt)){caption = 'Модель';}
+}
+
+
+model 'Артикул' = DATA STRING[40](Article) CHARWIDTH 20;
+model 'Артикул' (Item i) = model(article(i)) IN itemArticle;
+
+EXTEND FORM item
+    PROPERTIES (i) READONLY model
+;
+
+EXTEND FORM items
+    PROPERTIES (i) READONLY AFTER idArticle(i) model
+;
+
+CONSTRAINT DROPPED(Article a IS Article) AND [GROUP SUM 1 IF NOT article(Item io) BY PREV(article(io))](a)
+    MESSAGE 'Запрещено удалять модель при наличии товаров по ней';
+
+@defineOption(allowDoubleParamItem, 'Разрешить дублирование товара по модели + размеру + сорту + цвету', items);
+
+CONSTRAINT SET([GROUP SUM 1 BY article(Sku sk), size(sk), sort(sk), color(sk)](Article a, Size sz, Sort s, Color c) > 1) AND NOT allowDoubleParamItem()
+    MESSAGE 'Запрещено дублировать товары по модели + размеру + сорту + цвету';
+
+@defineOption(allowNullIdArticle, 'Разрешить пустой код модели', items);
+
+CONSTRAINT (SET(Article a IS Article) OR DROPPED(id(a))) AND a IS Article AND NOT id(a) AND NOT allowNullIdArticle()
+    MESSAGE 'Код модели не должен быть пустым';
+
+isOwn 'Собственные' = ABSTRACT VALUE BOOLEAN (Item) MATERIALIZED;
+
+EXTEND FORM items
+    FILTERGROUP isOwn
+        FILTER 'Собственные' isOwn(i)
+        FILTER 'Не собственные' NOT isOwn(i)
+;
+
+@defineOption(allowEmptyItemProps, 'Разрешить пустые параметры товара (цвет, сорт, размер)', items);
+
+CONSTRAINT (SET(Item i IS Item) OR SETCHANGED(isOwn(i)) OR CHANGED(sort(i)) OR CHANGED(size(i)) OR CHANGED(color(i))) AND skuType(i) == SkuType.skuTypeItem AND isOwn(i) 
+    AND NOT (sort(i) AND size(i) AND color(i)) AND NOT allowEmptyItemProps()
+    MESSAGE 'Не заполнены обязательные параметры товара (цвет, сорт, размер)';
+
+CLASS GOST 'ГОСТ' ;
+TABLE gost (GOST);
+
+name 'Наименование' = DATA ISTRING[30](GOST) CHARWIDTH 15;
+description 'Описание' = DATA ISTRING[100](GOST);
+
+FORM GOST 'ГОСТ'
+    OBJECTS s = GOST PANEL
+    PROPERTIES(s) name, description
+    EDIT GOST OBJECT s
+;
+
+FORM GOSTs 'ГОСТы'
+    OBJECTS s = GOST
+    PROPERTIES(s) READONLYIF isReadonly() name, description
+    PROPERTIES(s) NEWSESSION NEW, EDIT, DELETE
+    ORDERS name(s)
+
+    LIST GOST OBJECT s
+;
+
+@extendFormEditable(GOSTs);
+
+CLASS ArticleKind 'Вид изделия';
+TABLE articleKind (ArticleKind);
+
+name 'Наименование' = DATA ISTRING[120](ArticleKind) IN id;
+fullName 'Полное наименование (для заявки на EAN)' = DATA ISTRING[120](ArticleKind);
+
+codeOKRB 'Код ОКРБ' = DATA ISTRING[20](ArticleKind);
+
+articleKind = DATA ArticleKind (Article) INDEXED;
+nameArticleKind 'Вид изделия'(Article a) = name(articleKind(a));
+
+CONSTRAINT DROPPED(ArticleKind a IS ArticleKind) AND [GROUP SUM 1 IF NOT articleKind(Article io) BY PREV(articleKind(io))](a)
+    MESSAGE 'Запрещено удалять вид изделия при наличии моделей по нему';
+
+WHEN LOCAL FORMS article CHANGED(articleKind(Article a)) AND NOT CHANGED(caption(a)) DO
+    caption(a) <- name(articleKind(a));
+
+articleKind(Item i) = articleKind(article(i)) MATERIALIZED;
+nameArticleKind 'Вид изделия'(Item i) = name(articleKind(i));
+
+VAT = DATA Range(ArticleKind);
+valueVAT 'НДС, %' (ArticleKind a) = valueCurrentRate(VAT(a));
+
+skipSetArticleKindVAT = ABSTRACT BOOLEAN ();
+
+WHEN SETCHANGED(articleKind(Item i)) AND VAT(articleKind(i)) AND NOT CHANGED(VAT(i, defaultCountry())) AND NOT skipSetArticleKindVAT() DO {
+    VAT(i, defaultCountry()) <- VAT(articleKind(i));
+}
+
+WHEN SETCHANGED (VAT(ArticleKind a)) AND NOT skipSetArticleKindVAT() DO {
+    VAT(Item i, defaultCountry()) <- VAT(a) WHERE a == articleKind(i);
+}
+
+FORM articleKind 'Вид изделия'
+    OBJECTS t = ArticleKind PANEL
+    PROPERTIES(t) name, valueVAT, fullName, codeOKRB
+    EDIT ArticleKind OBJECT t
+;
+
+FORM articleKinds 'Виды изделий'
+    OBJECTS t = ArticleKind
+    PROPERTIES(t) READONLYIF isReadonly() name, valueVAT, fullName, codeOKRB
+    PROPERTIES(t) NEWSESSION NEW, EDIT, DELETE
+    ORDERS name(t)
+
+    OBJECTS a = Article
+    PROPERTIES (a) READONLY id, model, caption, codeCustomsGroupDefaultCountry
+    ORDERS id(a)
+    FILTERS articleKind(a) == t
+
+    LIST ArticleKind OBJECT t
+;
+
+@extendFormEditable(articleKinds);
+
+DESIGN articleKinds {
+    NEW tabs BEFORE TOOLBARBOX {
+        tabbed = TRUE;
+        fill = 1;
+        MOVE BOX(a){
+            caption = 'Модели';
+        }
+    }
+}
+
+EXTEND FORM article
+    PROPERTIES (a) model, nameArticleKind
+;
+
+EXTEND FORM articles
+    PROPERTIES (a) READONLYIF isReadonly() BEFORE canonicalNameItemGroup(a) model, nameArticleKind
+;
+
+NAVIGATOR {
+    skuNavigator{
+        NEW articleKinds;
+        NEW GOSTs;
+    }
+}
+
+WHEN LOCAL CHANGED(customsGroup(defaultCountry(), article(Item i))) AND NOT CHANGED(customsGroup(defaultCountry(), i)) AND NOT useDiffProperty() DO
+    customsGroup(defaultCountry(), i) <- customsGroup(defaultCountry(), article(i));
+
+CLASS TechnicalRegulation 'Технический регламент ТС';
+TABLE technicalRegulation (TechnicalRegulation);
+
+name 'Наименование' = DATA ISTRING[100](TechnicalRegulation) CHARWIDTH 30;
+description 'Описание' = DATA ISTRING[100](TechnicalRegulation);
+
+FORM technicalRegulation 'Технический регламент ТС'
+    OBJECTS s = TechnicalRegulation PANEL
+    PROPERTIES(s) name, description
+    EDIT TechnicalRegulation OBJECT s
+;
+
+FORM technicalRegulations 'Технические регламенты ТС'
+    OBJECTS s = TechnicalRegulation
+    PROPERTIES(s) READONLYIF isReadonly() name, description
+    PROPERTIES(s) NEWSESSION NEW, EDIT, DELETE GRID
+    ORDERS name(s)
+
+    LIST TechnicalRegulation OBJECT s
+;
+
+isTrackingCustomsGroup 'Подлежит прослеживанию' (Article a) = isTracking(customsGroup(defaultCountry(), a));
+
+itemTransportationCost 'Товар, являющийся Транспортными расходами' = DATA Item();
+nameItemTransportationCost 'Товар, являющийся Транспортными расходами' = name(itemTransportationCost());
+isTransport 'Является транспортными расходами' (Sku s) = s == itemTransportationCost();
+
+EXTEND FORM options PROPERTIES() nameItemTransportationCost;
+DESIGN options { items { MOVE PROPERTY(nameItemTransportationCost()); } }
+
+isTrackingCustomsGroupOnly 'Подлежит прослеживанию (от кода ТН ВЭД)' (Sku sku) = isTracking(customsGroup(defaultCountry(), sku)) MATERIALIZED;

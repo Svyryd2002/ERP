@@ -1,0 +1,331 @@
+MODULE EvotorPriceTransactionV2;
+
+REQUIRE EvotorMasterDataV2, NativeMachinery, CashRegisterPriceTransaction, Item, LotTypeRu, ItemArticle, MachineryPriceTransactionStockTax;
+
+NAMESPACE EvotorV2;
+
+saltUuid 'Соль uuid' = DATA ISTRING[8] ();
+versionUuid 'Версия uuid' = '4000';
+variantUuid 'Вариант uuid' = '8000';
+
+onStarted () + {
+    IF NOT saltUuid() THEN
+        saltUuid() <- [FORMULA ISTRING[8] 'lpad(to_hex(cast(extract(epoch from current_timestamp) as bigint)), 8, \'0\')']();
+}
+
+major (Object o) = FORMULA ISTRING[4] 'left(lpad(to_hex($1), 16, \'0\'), 4)';
+minor (Object o) = FORMULA ISTRING[12] 'right(lpad(to_hex($1), 16, \'0\'), 12)';
+
+uuid (Object o) = ISTRING[36](lower(CONCAT '-', saltUuid(), major(o), versionUuid(), variantUuid(), minor(o)));  
+
+// Для примера Item - остальные объекты аналогично
+item (ISTRING[36] s) = GROUP MAX Item i AS Item BY uuid(i);  
+
+modifiedAt = DATA LOCAL NUMERIC();
+details = DATA LOCAL STRING();
+id = DATA LOCAL STRING();
+type = DATA LOCAL STRING();
+status = DATA LOCAL STRING();
+
+xRateLimitResetItems = DATA DATETIME (EvotorStore);
+
+FORM asyncTransaction
+    PROPERTIES() modifiedAt, details, id, type, status
+;
+
+idGroupTransaction = DATA STRING[100] (CashRegisterPriceTransaction);
+statusGroupTransaction = DATA STRING[50] (CashRegisterPriceTransaction);
+evotorStore (CashRegisterPriceTransaction t) = evotorStore(groupCashRegister(t));
+idItemTransaction = DATA STRING[100] (CashRegisterPriceTransaction);
+statusItemTransaction = DATA STRING[50] (CashRegisterPriceTransaction);
+filterBarcode(STRING idSku, STRING barcode) = GROUP MAX Sku s IF idSku = id(s) AND idBarcode(s) = barcode;
+skuGroupTransaction(SkuGroup sc, MachineryPriceTransaction t) = GROUP LAST Barcode b ORDER b
+    WHERE (in(t,b) AND skuGroup(t,b) == sc) OR (level(skuGroup(t,b), sc));
+
+//создание/обновление товарных групп в облаке Эвотор 
+asyncUploadItemGroup(CashRegisterPriceTransaction t) {
+    NEWSESSION {
+        EXPORT JSON FROM id = 'a12aad7d-d6a8-413b-acd8-' + LONG(ItemGroup g),
+            name = name(g), parent_id = 'a12aad7d-d6a8-413b-acd8-' + LONG(parent(g))
+            WHERE skuGroupTransaction(g,t) ;
+        LOCAL headersX = TEXT (TEXT);
+        headersX('X-Authorization') <- tokenXAuth(token(evotorStore(groupCashRegister(t))));
+        headersX('Accept') <- 'application/vnd.evotor.v2+bulk+json';
+        headersX('Content-Type') <- 'application/vnd.evotor.v2+bulk+json';
+        LOCAL f = FILE();
+        TRY EXTERNAL HTTP PUT 'https://api.evotor.ru/stores/' + uidEvotorStore(groupCashRegister(t)) + '/product-groups'
+            HEADERS headersX HEADERSTO headersAns PARAMS exportFile() TO f;
+        CATCH {
+            IF statusHttp() = 429 THEN{
+                xRateLimitResetItems(evotorStore(t)) <- sumSeconds(currentDateTime(), LONG(headersAns('X-RateLimit-Reset')));
+                addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), 'Превышен лимит запросов по магазину. Дата разблокировки ', xRateLimitResetItems(evotorStore(t))));
+            }
+            ELSE {
+                addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), messageCaughtException()));
+            }
+            APPLY; 
+            RETURN;  
+        }
+        IF f() THEN {
+            IMPORT asyncTransaction JSON FROM f();
+            IF status() = 'ACCEPTED' AND id() AND t IS CashRegisterPriceTransaction THEN {
+                idGroupTransaction(t) <- STRING[100](id());
+                statusGroupTransaction(t) <- STRING[50](status()); 
+            }
+            ELSE{
+                fileToString(f());
+                addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), 'Ошибка создания транзакции(товарные группы)', resultString()));
+            }
+        }
+        APPLY;
+    }
+}
+
+//свойства товаров
+typeEvotor = ABSTRACT STRING (Item);
+typeEvotor (Item i) += CASE 
+    WHEN lotType(i) = LotType.milk THEN 'DAIRY_MARKED'
+    WHEN lotType(i) = LotType.lp THEN 'LIGHT_INDUSTRY_MARKED'
+    WHEN lotType(i) = LotType.medicine THEN 'MEDICINE_MARKED'
+    WHEN lotType(i) = LotType.perfumery THEN 'PERFUME_MARKED'
+    WHEN lotType(i) = LotType.photos THEN 'PHOTOS_MARKED'
+    WHEN lotType(i) = LotType.shoes THEN 'SHOES_MARKED'
+    WHEN lotType(i) = LotType.tyres THEN 'TYRES_MARKED'
+    WHEN lotType(i) = LotType.tobaccoProduct THEN 'TOBACCO_PRODUCTS_MARKED'
+    WHEN lotType(i) = LotType.tobacco THEN 'TOBACCO_MARKED'
+    WHEN lotType(i) = LotType.water THEN 'WATER_MARKED'
+    WHEN NOT lotType(i) THEN 'NORMAL'
+    ELSE 'NORMAL'
+;
+
+vatEvotor (MachineryPriceTransaction t, Barcode b) = CASE 
+    WHEN VAT(t, b) = 10 THEN 'VAT_10'
+    WHEN VAT(t, b) = 20 OR VAT(t,b) = 18 THEN 'VAT_18'
+    WHEN VAT(t, b) = 0 THEN 'VAT_0'
+    ELSE 'NO_VAT'
+;
+
+//создание/обновление товаров в облаке Эвотор 
+asyncUploadItem(CashRegisterPriceTransaction t){
+    LOCAL f = FILE();
+    EXPORT JSON FROM parent_id = 'a12aad7d-d6a8-413b-acd8-' + LONG(itemGroup(Item i)),
+        name = STRING[155](name(i)), measure_name = shortNameUOM(i), tax = vatEvotor(t,barcode(i)), id = '42110e1b-d9c4-45c4-8952-' +  LONG(i), 
+        allow_to_sell = TRUE, price = price(t, barcode(i)), //description = (description(i)),
+        article_number = idArticle(i),
+        code = (OVERRIDE id(i), idBarcode(i)), barcodes = (CONCAT '','[', (GROUP CONCAT '"' + id(Barcode b) + '"', ',' IF sku(b) = i AND in(t, b) ORDER b),']'),
+        type = typeEvotor(i), cost_price = price(t, barcode(i)), quantity = currentBalance(i, stock(t))
+    WHERE in(t, Barcode barcode) AND sku(barcode) = i AND filterBarcode(id(i), id(barcode));
+    LOCAL headersX = TEXT (TEXT);
+    headersX('X-Authorization') <- tokenXAuth(token(evotorStore(groupCashRegister(t))));
+    headersX('Accept') <- 'application/vnd.evotor.v2+bulk+json';
+    headersX('Content-Type') <- 'application/vnd.evotor.v2+bulk+json';
+    TRY EXTERNAL HTTP PUT 'https://api.evotor.ru/stores/' + uidEvotorStore(groupCashRegister(t)) + '/products'
+        HEADERS headersX HEADERSTO headersAns PARAMS exportFile() TO f;
+    CATCH {
+        IF statusHttp() = 429 THEN{
+            xRateLimitResetItems(evotorStore(t)) <- sumSeconds(currentDateTime(), LONG(headersAns('X-RateLimit-Reset')));
+            addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), 'Превышен лимит запросов по магазину. Дата разблокировки ', xRateLimitResetItems(evotorStore(t))));
+        }
+        ELSE {
+            addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), messageCaughtException()));
+        }
+        APPLY; 
+        RETURN;
+    }
+    IF f() THEN {
+        IMPORT asyncTransaction JSON FROM f();
+        IF status() = 'ACCEPTED' AND id() AND t IS CashRegisterPriceTransaction THEN {
+            idItemTransaction(t) <- STRING[100](id());
+            statusItemTransaction(t) <- STRING[50](status()); 
+        }
+        ELSE{
+            fileToString(f());
+            addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), 'Ошибка создания транзакции(товары)', resultString()));
+        }
+    }
+    APPLY;
+}
+
+//получение информации о транзакции
+getInfoBulks(CashRegisterPriceTransaction t) {
+    IF idGroupTransaction(t) AND statusGroupTransaction(t) == 'ACCEPTED' THEN NEWSESSION {
+        LOCAL f = FILE();
+        LOCAL headersX = TEXT (TEXT);
+        headersX('X-Authorization') <- tokenXAuth(token(evotorStore(groupCashRegister(t))));
+        headersX('Accept') <- 'application/vnd.evotor.v2+bulk+json';
+        headersX('Content-Type') <- 'application/vnd.evotor.v2+bulk+json';
+        TRY EXTERNAL HTTP GET 'https://api.evotor.ru/bulks/' + idGroupTransaction(t) HEADERS headersX HEADERSTO headersAns TO f;
+        CATCH {
+            IF statusHttp() = 429 THEN{
+                xRateLimitResetItems(evotorStore(t)) <- sumSeconds(currentDateTime(), LONG(headersAns('X-RateLimit-Reset')));
+                addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), 'Превышен лимит запросов по магазину. Дата разблокировки ', xRateLimitResetItems(evotorStore(t))));
+            }
+            ELSE {
+                addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), messageCaughtException()));
+            }
+            APPLY; 
+            RETURN;
+        }
+        IF f() THEN{
+            IMPORT asyncTransaction JSON FROM f();
+            IF id() = idGroupTransaction(t) AND status() = 'COMPLETED' THEN {
+                statusGroupTransaction(t) <- 'COMPLETED';
+                idGroupTransaction(t) <- NULL;
+            }
+            IF id() = idGroupTransaction(t) AND status() = 'FAILED' THEN {
+                statusGroupTransaction(t) <- 'FAILED';
+                idGroupTransaction(t) <- NULL;
+                addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), 'Ошибка обработки транзакции(товарные группы)'), details());
+            }
+        }
+        APPLY;
+    }
+    IF idItemTransaction(t) AND statusItemTransaction(t) == 'ACCEPTED' THEN {
+        LOCAL f = FILE();
+        LOCAL headersX = TEXT (TEXT);
+        headersX('X-Authorization') <- tokenXAuth(token(evotorStore(groupCashRegister(t))));
+        headersX('Accept') <- 'application/vnd.evotor.v2+bulk+json';
+        headersX('Content-Type') <- 'application/vnd.evotor.v2+bulk+json';
+        TRY EXTERNAL HTTP GET 'https://api.evotor.ru/bulks/' + idItemTransaction(t) HEADERS headersX TO f;
+        CATCH {
+            IF statusHttp() = 429 THEN{
+                xRateLimitResetItems(evotorStore(t)) <- sumSeconds(currentDateTime(), LONG(headersAns('X-RateLimit-Reset')));
+                addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), 'Превышен лимит запросов по магазину. Дата разблокировки ', xRateLimitResetItems(evotorStore(t))));
+            }
+            ELSE {
+                addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), messageCaughtException()));
+            }
+            APPLY; 
+            RETURN;
+        }
+        IF f() THEN{
+            IMPORT asyncTransaction JSON FROM f();
+            IF id() = idItemTransaction(t) AND status() = 'COMPLETED' THEN {
+                statusItemTransaction(t) <- 'COMPLETED';
+                idItemTransaction(t) <- NULL;
+            }
+            IF id() = idItemTransaction(t) AND status() = 'FAILED' THEN {
+                statusItemTransaction(t) <- 'FAILED';
+                idItemTransaction(t) <- NULL;
+                addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), 'Ошибка обработки транзакции(товары)'), details());
+            }
+        }
+        APPLY;
+    }
+}
+
+//-----------------------очистка базы товаров-----------------------//
+
+clearItemsBeforeSnapshotEvotor 'Очищать товары(при выгрузке целиком)' = DATA BOOLEAN ();
+
+countItems = DATA LOCAL INTEGER ();
+countProductGroups = DATA LOCAL INTEGER ();
+
+FORM getInfoItems
+    PROPERTIES() IN paging next_cursor
+
+    OBJECTS items = INTEGER
+    PROPERTIES(items) id
+    FILTERS imported(items)
+;
+
+countItems (GroupCashRegister g){
+    LOCAL f = FILE ();
+    LOCAL items = BOOLEAN (STRING);
+    headers('X-Authorization') <- tokenXAuth(token(evotorStore(g)));
+    WHILE TRUE DO{
+        EXTERNAL HTTP GET CONCAT '', 'https://api.evotor.ru/stores/' + uidEvotorStore(g) + '/products?', 
+            'fields=id' IF NOT next_cursor(), 'cursor=' + next_cursor()
+            HEADERS headers TO f;
+        IMPORT getInfoItems JSON FROM f();
+        FOR (id(INTEGER i)) DO items(id(i)) <- TRUE;
+        IF NOT next_cursor() THEN BREAK;
+    }
+    countItems() <- GROUP SUM 1 IF items(STRING s);
+}
+
+clearProuctGroups 'Очистка базы товаров магазина(каталог) '(GroupCashRegister g, BOOLEAN notify){
+    LOCAL f = FILE ();
+    LOCAL groups = BOOLEAN (STRING);
+    headers('X-Authorization') <- tokenXAuth(token(evotorStore(g)));
+    WHILE TRUE DO{
+        EXTERNAL HTTP GET CONCAT '', 'https://api.evotor.ru/stores/' + uidEvotorStore(g) + '/product-groups?', 
+            'fields=id' IF NOT next_cursor(), 'cursor=' + next_cursor()
+            HEADERS headers TO f;
+        IMPORT getInfoItems JSON FROM f();
+        FOR (id(INTEGER i)) DO groups(id(i)) <- TRUE;
+        IF NOT next_cursor() THEN BREAK;
+    }
+    IF notify THEN countItems(g);
+    countProductGroups() <- GROUP SUM 1 IF groups(STRING s);
+    IF countProductGroups() AND notify THEN {
+        ASK (CONCAT '\n', 'Всего ' + countProductGroups() + ' товарных групп', countItems() + ' товаров', 'Вы точно хотите продолжить удаление?') DO {
+            LOCAL result = TEXT();
+            result() <- GROUP CONCAT STRING s, ',' IF  groups(s) ORDER s;
+            EXTERNAL HTTP DELETE 'https://api.evotor.ru/stores/' + uidEvotorStore(g) + '/product-groups?id=' + result() HEADERS headers;
+            IF statusHttp() = 204 AND notify THEN 
+                MESSAGE 'Товары успешно удалены ';            
+        }
+    }
+    IF countProductGroups() AND NOT notify THEN {
+        LOCAL result = TEXT();
+        result() <- GROUP CONCAT STRING s, ',' IF  groups(s) ORDER s;
+        EXTERNAL HTTP DELETE 'https://api.evotor.ru/stores/' + uidEvotorStore(g) + '/product-groups?id=' + result() HEADERS headers;
+    }
+}
+
+clearAllItemsEvotor 'Очистка всех товаров в облаке Эвотор' (){
+    FOR isEvotor(GroupCashRegister g) DO{
+        clearProuctGroups(g, NULL);
+    }
+    MESSAGE 'Все товары очищены';
+}
+
+EXTEND FORM integrationData
+    PROPERTIES () clearItemsBeforeSnapshotEvotor, clearAllItemsEvotor;
+
+DESIGN integrationData{
+    evotor{
+        MOVE PROPERTY (clearItemsBeforeSnapshotEvotor());
+        BOX(auth){
+            MOVE PROPERTY (clearAllItemsEvotor());
+        }
+    }
+}
+
+sendEvotorPriceTransaction (CashRegisterPriceTransaction t){
+    TRY{
+        IF xRateLimitResetItems(evotorStore(t)) >= currentDateTime() THEN {
+            MESSAGE (CONCAT ' ', 'ОЖИДАНИЕ', 'ТОВАРЫ : Транзакции по магазину', name(evotorStore(t)), 
+                address(evotorStore(t)), 'заблокированны до', xRateLimitResetItems(evotorStore(t)));
+            RETURN;
+        }
+        ELSE IF xRateLimitResetItems(evotorStore(t)) THEN NEWSESSION {
+            xRateLimitResetItems(evotorStore(t)) <- NULL;
+            APPLY;
+        }
+        getInfoBulks(t);
+        IF statusGroupTransaction(t) = 'COMPLETED' AND statusItemTransaction(t) = 'COMPLETED' THEN {
+            succeeded(t) <- TRUE;
+            dateTimeSucceeded(t) <- currentDateTime();
+            APPLY;
+        }
+        ELSE {
+            NEWSESSION { dateTimeProcessing(t) <- currentDateTime(); APPLY; }
+            IF snapshot(t) AND clearItemsBeforeSnapshotEvotor() THEN clearProuctGroups(groupCashRegister(t), NULL);
+            asyncUploadItemGroup(t);
+            asyncUploadItem(t);
+        }
+    }
+    CATCH {
+        addMachineryError(t, (CONCAT ' : ' , nameGroupMachinery(t), 'Ошибка при выполнении операции ', 
+            messageCaughtException()), messageCaughtException());
+    }
+}
+
+sendMachineryPriceTransaction(MachineryPriceTransaction t) + {
+    IF handlerModel(groupMachinery(t)) = 'lsf.evotor' AND t IS CashRegisterPriceTransaction
+        AND notSucceeded(t) THEN NEWSESSION {
+        sendEvotorPriceTransaction(t);
+    }
+}

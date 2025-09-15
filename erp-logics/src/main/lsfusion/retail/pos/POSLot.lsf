@@ -1,0 +1,162 @@
+MODULE POSLot;
+
+REQUIRE POS, ZReportLot;
+
+NAMESPACE POS;
+
+dropLot 'Сбросить' (ReceiptDetail d) {
+    lot(d) <- NULL;
+}
+
+skipShowLot = ABSTRACT VALUE BOOLEAN (ReceiptDetail);
+
+EXTEND FORM POS
+    PROPERTIES(d) READONLY idLot SHOWIF (lotType(sku(d)) AND NOT skipShowLot(d)) BACKGROUND RGB(255,224,224) IF NOT lot(d) PANEL
+    PROPERTIES(d) SHOWIF d IS ReceiptReturnDetail AND lot(d) dropLot
+;
+
+DESIGN POS {
+    PANEL(d) {
+        NEW batchContainer AFTER PROPERTY(nameSkuPanel) {
+            horizontal = TRUE;
+            alignment = STRETCH;
+            MOVE PROPERTY(nameBatchPanel);
+            MOVE PROPERTY(idLot(d)) {
+                panelCaptionVertical = TRUE; focusable = FALSE; font = 'bold 24';
+            }
+            MOVE PROPERTY(dropLot(d)) { focusable = FALSE; font = 'bold 24'; }
+        }
+    }
+}
+
+price = ABSTRACT VALUE NUMERIC[16,4] (Lot, Receipt);
+price (Lot l, Receipt r) += currentPOSPrice(sku(l), r);
+
+skipCheckPosLot 'Не проверять обязательность сканирования марки на POS' = DATA BOOLEAN ();
+overSkipCheckPosLot 'Не проверять обязательность сканирования марки на POS' = ABSTRACT VALUE BOOLEAN (Receipt);
+overSkipCheckSkuPosLot 'Не проверять обязательность сканирования марки на POS' = ABSTRACT VALUE BOOLEAN (Sku);
+
+EXTEND FORM options PROPERTIES skipCheckPosLot();
+
+DESIGN options {
+    sale {
+        MOVE PROPERTY(skipCheckPosLot());
+    }
+}
+
+skipCreateLotOnChangeBarcode = ABSTRACT VALUE BOOLEAN ();
+checkCreateLot ABSTRACT LIST (STRING[200], Receipt);
+
+checkLot ABSTRACT LIST (Lot, DepartmentStore);
+createDetail = DATA LOCAL BOOLEAN ();
+
+overExplicitLot = ABSTRACT VALUE BOOLEAN (Sku, DepartmentStore);
+customLot = ABSTRACT VALUE Lot (STRING[200]);
+
+overChangeBarcodeSale(STRING[200] b, Receipt r) + {
+    initialBarcode() <- trim(initialBarcode());
+    IF (length(initialBarcode()) >= OVERRIDE lotMinLength(), 20 ) OR customLot(initialBarcode()) THEN {
+        IF NOT skipCreateLotOnChangeBarcode() THEN checkCreateLot(initialBarcode(), r);
+        FOR (Lot l = lot(barcodeToId(initialBarcode())) OR l = customLot(initialBarcode())) AND Sku s = sku(l) DO {
+            createDetail() <- TRUE;
+            checkLot(l, departmentStore(r));
+            IF createDetail() THEN {
+                NEW d = ReceiptSaleDetail {
+                    receipt(d) <- r;
+                    idBarcode(d) <- idBarcode(s);
+                    sku(d) <- s;
+                    quantity(d) <- 1.0;
+                    price(d) <- price(l, r);
+                    lot(d) <- l;
+                    IF explicitBatchLedger(r) THEN {
+                        IF batch(l) THEN
+                            batch(d) <- batch(l);
+                        ELSE
+                            setSaleDetailBatch(d, r);
+                    }
+                    focusQuantity(d);
+                    overCreateSaleDetail(d);//возможно нужно будет отключить
+                }
+            }
+            consumedChangeBarcodeSaleReceipt() <- TRUE;
+        } 
+    } ELSE {
+        FOR Sku sk = skuBarcode(b, currentDate()) AND DepartmentStore dt = departmentStore(r) DO {
+            IF (explicitLot(sk) OR overExplicitLot(sk, dt)) AND NOT (overSkipCheckSkuPosLot(sk) OR skipCheckPosLot() OR overSkipCheckPosLot(r)) THEN {
+                MESSAGE 'Товар подлежит обязательной маркировке. Просканируйте контрольную марку вместо штрихкода'; 
+                consumedChangeBarcodeSaleReceipt() <- TRUE;
+            }
+        }
+    }
+}
+
+returnLot = DATA LOCAL Lot();
+
+overChangeBarcodeReturn(STRING[200] b, Receipt receipt) + {
+    returnLot() <- NULL;
+    IF length(b) >= OVERRIDE lotMinLength(), 20 THEN
+        FOR Lot l = lot(barcodeToId(b)) AND Sku s = sku(l) DO {
+            barcodeConsumed() <- TRUE;
+            returnLot() <- l;
+            IF currentBalance(l) > 0 THEN {
+                MESSAGE 'Контрольная марка присутствует на остатках. Ее возврат невозможен.';
+            } ELSE {
+                IF lastReceiptSaleDetail(l) THEN {
+                    createReturn(receipt, lastReceiptSaleDetail(l), barcodeInput());
+                } ELSE {
+                    barcodeConsumed() <- NULL;
+                    IF NOT barcodeConsumed() THEN {
+                        LOCAL created = BOOLEAN();
+                        created() <- NULL;
+                        DIALOG scanBarcodeReturnReceipt OBJECTS d = departmentStore(receipt), s = s, r INPUT DO {
+                            IF r IS ReceiptSaleDetail THEN {
+                                createReturn(receipt, r, barcodeInput());
+                                created() <- TRUE;
+                                barcodeConsumed() <- TRUE;
+                            }
+                        }
+                        IF NOT created() THEN {
+                            IF NOT forbidNullSaleDetail() THEN {
+                                NEW d = ReceiptReturnDetail {
+                                    receipt(d) <- receipt;
+                                    idBarcode(d) <- idBarcode(s);
+                                    sku(d) <- s;
+                                    quantity(d) <- 1.0;
+                                    price(d) <- price(l, receipt);
+                                    VAT(d) <- VAT(s, departmentStore(receipt));
+                                    lot(d) <- l;
+                                    focusQuantity(d);
+                                    IF explicitBatchLedger(receipt) THEN {
+                                        IF batch(l) THEN {
+                                            batch(d) <- batch(l);
+                                            price(d) <- currentPOSPrice[Batch, Receipt](batch(l), receipt);
+                                            created() <- TRUE;
+                                            barcodeConsumed() <- TRUE;
+                                        }
+                                        //                        ELSE
+                                        //                            setSaleDetailBatch(d, r);
+                                        IF NOT created() THEN
+                                            DELETE d;
+                                    }
+                                }
+                            } ELSE {
+                                MESSAGE 'Выберите чек для возврата';
+                            }
+                        }
+                    }
+                }
+            }
+        }
+}
+
+WHEN LOCAL FORMS POS CHANGED(receiptSaleDetail(ReceiptReturnDetail d)) AND NOT CHANGED (lot(d)) DO {
+    lot(d) <- lot(receiptSaleDetail(d));
+}
+
+
+overCreateSaleDetail(ReceiptDetail d) + {
+    IF (explicitLot(sku(d)) OR overExplicitLot(sku(d), departmentStore(d))) AND NOT (skipCheckPosLot() OR overSkipCheckPosLot(receipt(d)) OR overSkipCheckSkuPosLot(sku(d))) AND NOT lot(d) THEN {
+        MESSAGE 'Товар подлежит обязательной маркировке. Просканируйте контрольную марку вместо штрихкода';
+        DELETE d;
+    }
+};

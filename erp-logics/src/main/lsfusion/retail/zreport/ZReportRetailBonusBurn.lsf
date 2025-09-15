@@ -1,0 +1,130 @@
+MODULE ZReportRetailBonusBurn;
+
+REQUIRE ZReportRetailBonus;
+
+NAMESPACE ZReport;
+
+CLASS ABSTRACT BonusIncome 'Начисленные бонусы';
+
+discountCard = ABSTRACT DiscountCard (BonusIncome);
+date = ABSTRACT DATE (BonusIncome);
+burnDate = ABSTRACT DATE (BonusIncome);
+sum = ABSTRACT NUMERIC[18,4] (BonusIncome);
+leftSum = ABSTRACT NUMERIC[18,4] (BonusIncome);
+skip = ABSTRACT BOOLEAN (BonusIncome);
+
+EXTEND CLASS ReceiptSaleDetail: BonusIncome;
+burnDate 'Дата сгорания бонусов' = DATA DATE (ReceiptSaleDetail);
+leftSum 'Оставшиеся бонусы' = DATA NUMERIC[18,4] (ReceiptSaleDetail);
+
+burnDate (Receipt r) = burnDate(GROUP MAX ReceiptSaleDetail d IF receipt(d) == r AND burnDate(d));
+
+EXTEND FORM zReport
+    PROPERTIES(d) SHOWIF NOT sipShowBonus() burnDate[ReceiptSaleDetail], leftSum[ReceiptSaleDetail] READONLY 
+;
+EXTEND FORM zReports
+    PROPERTIES(d) READONLY SHOWIF NOT sipShowBonus() burnDate[ReceiptSaleDetail], leftSum[ReceiptSaleDetail]
+;
+
+discountCard[BonusIncome](ReceiptSaleDetail d) += discountCard(d);
+date[BonusIncome](ReceiptSaleDetail d) += date(d);
+burnDate[BonusIncome](ReceiptSaleDetail d) += burnDate(d);
+sum[BonusIncome](ReceiptSaleDetail d) += bonusSum(d) (-) returnBonusSum(d);
+leftSum[BonusIncome](ReceiptSaleDetail d) += leftSum(d);
+skip[BonusIncome](ReceiptSaleDetail d) += TRUE IF date(d) > subtract(currentDate(), blockDaysBonus());
+
+EXTEND CLASS BonusLedger: BonusIncome;
+burnDate 'Дата сгорания бонусов' = DATA DATE (BonusLedger);
+leftSum 'Оставшиеся бонусы' = DATA NUMERIC[18,4] (BonusLedger);
+
+EXTEND FORM discountCard
+    PROPERTIES(l) burnDate, leftSum READONLY
+;
+
+discountCard[BonusIncome](BonusLedger l) += RetailBonus.discountCard(l);
+date[BonusIncome](BonusLedger l) += RetailBonus.date(l);
+burnDate[BonusIncome](BonusLedger l) += burnDate(l);
+sum[BonusIncome](BonusLedger l) += RetailBonus.sum(l);
+leftSum[BonusIncome](BonusLedger l) += leftSum(l);
+skip[BonusIncome](BonusLedger l) += TRUE IF (RetailBonus.sum(l) < 0 OR RetailBonus.skip(l));
+
+overFillLeftBonuses ABSTRACT ();
+
+fillLeftBonuses 'Заполнить оставшиеся бонусы' () {
+    LOCAL leftSum = NUMERIC[18,4] (DiscountCard);
+    LOCAL extraSum = NUMERIC[18,4] (DiscountCard);
+    LOCAL extraSum = NUMERIC[18,4] (BonusIncome);
+    
+    leftSum(DiscountCard d) <- GROUP SUM leftSum(BonusIncome i) IF discountCard(i) == d;
+    extraSum(DiscountCard d) <- leftSum(d) (-) availableBonuses(d);
+    
+    extraSum(BonusIncome i) <- (PARTITION UNGROUP extraSum LIMIT leftSum(i) IF leftSum(i) AND NOT skip(i) ORDER burnDate(i), date(i), i BY discountCard(i)) WHERE extraSum(discountCard(i)) > 0;
+    leftSum(BonusIncome i) <- (leftSum(i) (-) extraSum(i)) WHERE extraSum(discountCard(i)) > 0;
+    
+    extraSum(DiscountCard d) <- - extraSum(d);
+    extraSum(BonusIncome i) <- (PARTITION UNGROUP extraSum LIMIT sum(i) (-) leftSum(i) IF NOT skip(i) ORDER DESC burnDate(i), date(i), i BY discountCard(i)) WHERE extraSum(discountCard(i)) > 0;
+    leftSum(BonusIncome i) <- (leftSum(i) (+) extraSum(i)) WHERE extraSum(discountCard(i)) > 0;
+    
+    overFillLeftBonuses();
+    APPLY;
+}
+
+//---------------------- Срок жизни бонусов ----------------------//
+
+databBurnDaysBonus 'Срок жизни бонусов' = DATA INTEGER (DATE);
+burnDaysBonus 'Срок жизни бонусов' (DATE date) = GROUP LAST databBurnDaysBonus(DATE dateIn) ORDER dateIn
+                                                                  WHERE databBurnDaysBonus(dateIn) AND dateIn <= (date AS DATE) IN public;
+overBurnDaysBonus 'Срок жизни бонусов' = OVERRIDE databBurnDaysBonus(DATE date), burnDaysBonus(date);
+burnDaysBonus 'Срок жизни бонусов' () = burnDaysBonus(currentDate());
+
+FORM addBurnDaysBonus 'Срок жизни бонусов'
+    OBJECTS d = DATE PANEL
+    PROPERTIES VALUE(d), databBurnDaysBonus(d)
+;
+
+addBurnDaysBonus '{historizable.add}' () { SHOW addBurnDaysBonus; } TOOLBAR IMAGE 'add.png' CHANGEKEY 'INSERT';
+
+FORM dialogBurnDaysBonus 'Срок жизни бонусов'
+    OBJECTS d = DATE
+    PROPERTIES addBurnDaysBonus() DRAW d, VALUE(d) READONLY, databBurnDaysBonus(d)
+    FILTERS databBurnDaysBonus(d)
+;
+
+dialogBurnDaysBonus 'Срок жизни бонусов' () { SHOW dialogBurnDaysBonus; } ASON CONTEXTMENU burnDaysBonus[] ASON CHANGE burnDaysBonus[];
+    
+EXTEND FORM options PROPERTIES() burnDaysBonus;
+DESIGN options { discountCards { MOVE PROPERTY(burnDaysBonus()); } }
+
+burnDaysBonus 'Срок жизни бонусов' = DATA INTEGER (Promotion);
+burnDaysBonus 'Срок жизни бонусов' (PromotionCondition c) = burnDaysBonus(promotion(c)) MATERIALIZED;
+
+EXTEND FORM promotion
+    PROPERTIES(sh) SHOWIF useBonus() burnDaysBonus
+;
+
+DESIGN promotion {
+    row01 {
+        MOVE PROPERTY(burnDaysBonus(sh));
+    }
+}
+
+EXTEND FORM promotions
+    PROPERTIES(sh) READONLY SHOWIF useBonus() burnDaysBonus
+;
+
+WHEN (SETCHANGED(sum(BonusLedger l))) AND sum(l) > 0 AND NOT burnDate(l) AND burnDaysBonus() DO {
+    burnDate(l) <- sum(date(l), burnDaysBonus(date(l)));
+}
+
+//---------------------- Перевод бонусов ----------------------//
+skipTransferBonusLedger (DiscountCard d) += TRUE IF d IS DiscountCard;
+
+WHEN SETCHANGED(discountCard(DiscountCard d)) DO {
+    FOR NUMERIC[18,4] sum = [GROUP SUM leftSum(BonusLedger l) BY burnDate(l), discountCard(l)](DATE burnDate, d) NEW l = BonusLedger DO {
+        discountCard(l) <- discountCard(d);
+        typeBonusLedger(l) <- TypeBonusLedger.transfer;
+        transferCard(l) <- d;
+        sum(l) <- sum;
+        burnDate(l) <- burnDate;
+    }
+}
